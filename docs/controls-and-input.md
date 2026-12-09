@@ -53,6 +53,8 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.
 
+- **Menu tab keys** (`menu_tab_left`, `menu_tab_right`; unbound by default, e.g. `Q` / `E` as classic PC menus have them): in the pause / front-end menus and on the map only, they press `LB` / `RB` (previous / next tab) instead of their on-foot action.
+
 - **Pilot-seat flight keys** (Classic PC, configurable with the flight bindings in `controls.ini`). Hold `W` to accelerate or climb in a helicopter and `S` to brake or descend. `A` / `D` work the rudder. To take off in a plane, build speed with `W` and keep it held while pulling the nose up with `Num5` or `K`. `Num8` / `I` lower the nose. `Num4` / `J` and `Num6` / `L` roll left and right. `Num+` / `Num-` are alternate throttle keys and `Num7` / `Num9` are alternate rudder keys. `Space` / `Num0` fire and `G` toggles the landing gear. Turn NumLock on to use the numpad. Mouse buttons keep their trigger inputs unless a flight binding claims them. Set `flight_mouse = 1` (or `LARP_FLIGHT_MOUSE=1`) to control pitch and roll with the mouse in the pilot seat.
 
 These need build 1.0.2.1 (checked at start) and change nothing when left off.
@@ -61,6 +63,14 @@ These need build 1.0.2.1 (checked at start) and change nothing when left off.
 When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the mouse in the indicated direction. You can keep the mouse still to hold the angle, or trace a circle to turn the stick. Release the button to center it.
 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
+
+### Puzzles without a key held (lock picks, fishing, puzzle and script triggers)
+The title's lock-pick puzzles read actions of their own (`LOCKPICK_LEFT_*` on the left stick, `LOCKPICK_RIGHT_*` on the right, `LOCKPICK_SINGLE_STICK_*`), fishing reads `MINIGAME_FISHING_LEFT/RIGHT_AXIS_*`, its part-way trigger puzzles `MINIGAME_PUZZLE_LT` / `RT`, and drills, failsafes and the gym `SCRIPT_LT` / `RT`. Every read of an action's value goes through one function of build 1.0.2.1; it is watched, and while a puzzle reads those actions (`play.log`: `puzzle: on`):
+- the mouse places the stick the puzzle reads, as `right_stick_drag` does (it stays where the mouse leaves it, recenters when the puzzle ends; the camera pauses); the move keys keep the left stick. A single-stick puzzle (key cloner, slim jim, the one-stick hot-wire, a safe's screwdriver) gets the mouse on the right stick only: in the Classic scheme it reads the right stick, and the left stick walks the player out of it. I/J/K/L push the right stick as well;
+- a puzzle reads its stick only off centre, so its own stick prompt (`INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL` and the like, `puzzle: its prompt is drawn`) puts the mouse on that stick for 3 s before any read, and a stick puzzle stays on for 1 s after its last read; a stick the mouse holds off centre that is not read ends it (`puzzle: over`);
+- a held mouse button (or the trigger's key) presses its trigger down over `puzzle_trigger_ms` (default 900) and, let go, it comes back as slowly, so a trigger can be held part-way (a drill's "lightly hold", the gym's "gradually release"). `SCRIPT_LT` / `RT` do this only while no weapon is out, so aiming and shooting stay at once.
+For fishing, the game's own reeling option **Hold** (Settings) reels with a button instead of turning the stick.
+The actions a puzzle reads are logged when they change (`puzzle: inputs read`). `puzzle_assist = 0` in `controls.ini` or `LARP_PUZZLE=0` turns this off. Method and addresses as in truekeys (github.com/FiveNine/truekeys, MIT).
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:

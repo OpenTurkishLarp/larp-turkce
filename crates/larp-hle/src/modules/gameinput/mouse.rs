@@ -376,6 +376,20 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "none",
     },
     ControlMeta {
+        key: "menu_tab_left",
+        aliases: &[],
+        label: "Menu: previous tab (LB)",
+        about: "In the pause / front-end menus and the map only: presses LB (previous tab), as Q does in classic PC menus. Replaces that key's on-foot action there. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "menu_tab_right",
+        aliases: &[],
+        label: "Menu: next tab (RB)",
+        about: "In the pause / front-end menus and the map only: presses RB (next tab), as E does in classic PC menus. Replaces that key's on-foot action there. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
         key: "left_stick_drag",
         aliases: &[],
         label: "Puzzle drag: left stick (hold)",
@@ -545,6 +559,96 @@ struct Bindings {
     right_drag_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
+    /// In a menu or the map: previous / next tab (LB / RB). None by default.
+    menu_left_vks: Vec<u8>,
+    menu_right_vks: Vec<u8>,
+    /// `menu_layout = gtav`: the menus read the keys as GTA V's PC frontend
+    /// does ([`GTAV_MENU_KEYS`]). Off by default.
+    gtav_menus: bool,
+    /// The pad button `headlights` presses at the wheel: B (default; the
+    /// title's Default scheme) or X (`headlights_button = x`, its Classic scheme).
+    headlights_bit: u32,
+    /// The number keys 1-4 press the D-pad (default); `number_keys = none` frees them.
+    number_dpad: bool,
+    /// `wheel = gtav`: the mouse wheel cycles the weapon / radio wheel only while
+    /// one is open, zooms (D-pad Up / Down) while aiming, scrolls (D-pad Up / Down)
+    /// in a menu, and does nothing else (the D-pad's sides toggle the radio and
+    /// detonate on foot, indicate at the wheel). Default: D-pad Left / Right always.
+    gtav_wheel: bool,
+    /// `flight_yaw_steers = 1`: the yaw keys also push the stick's sideways
+    /// axis. The title steers an aircraft on the ground with that axis (the
+    /// keyboard's A / D steered nothing there, 7 December), and in the air
+    /// yaw and roll together make the turn GTA V's A / D make.
+    flight_yaw_steers: bool,
+    /// On a bicycle (keyboard driving): front brake (RT), as Q is in GTA V. None by default.
+    bicycle_front_brake_vks: Vec<u8>,
+    /// Skydiving / under a parachute (the title's Classic scheme: A opens, Y
+    /// detaches, LT / RT brake left / right, RB fires): the keys that open
+    /// and detach (A and Y: F in GTA V does both), brake left (LT, Q) and
+    /// right (RT, E). With any of them bound, LMB opens and fires (A and RB,
+    /// as GTA V's LMB deploys, then fires) and RMB brakes nothing. None by default.
+    parachute_open_vks: Vec<u8>,
+    parachute_brake_left_vks: Vec<u8>,
+    parachute_brake_right_vks: Vec<u8>,
+}
+
+impl Bindings {
+    /// Any parachute key is bound: only then is the player's parachute read.
+    fn parachute_keys(&self) -> bool {
+        !self.parachute_open_vks.is_empty()
+            || !self.parachute_brake_left_vks.is_empty()
+            || !self.parachute_brake_right_vks.is_empty()
+    }
+
+    fn parachute_claims(&self, vk: u8) -> bool {
+        self.parachute_open_vks.contains(&vk)
+            || self.parachute_brake_left_vks.contains(&vk)
+            || self.parachute_brake_right_vks.contains(&vk)
+    }
+}
+
+/// The keys GTA V's PC frontend reads, and the pad buttons they press in a
+/// menu with `menu_layout = gtav`: Enter / Backspace / Esc accept / cancel,
+/// Space X, Tab Y, Q / E LB / RB, Shift L3, Ctrl R3, Delete X, Caps Lock the
+/// View button. Any other key keeps its play binding there.
+const GTAV_MENU_KEYS: [(u8, u32); 19] = [
+    (0x27, RIGHT),
+    (0x0D, A),
+    (0x08, B),
+    (0x1B, B),
+    (0x20, X),
+    (0x2E, X),
+    (0x09, Y),
+    (b'Q', LEFT_SHOULDER),
+    (b'E', RIGHT_SHOULDER),
+    (0x10, LEFT_STICK),
+    (0xA0, LEFT_STICK),
+    (0xA1, LEFT_STICK),
+    (0x11, RIGHT_STICK),
+    (0xA2, RIGHT_STICK),
+    (0xA3, RIGHT_STICK),
+    (0x14, VIEW),
+    (0x26, UP),
+    (0x28, DOWN),
+    (0x25, LEFT),
+];
+/// GTA V's frontend triggers: Page Down LT, Page Up RT.
+const GTAV_MENU_LT: u8 = 0x22;
+const GTAV_MENU_RT: u8 = 0x21;
+
+impl Bindings {
+    /// Any menu key is bound (tab keys, or the GTA V menu layout): only then
+    /// do the menus read keys of their own.
+    fn menu_tabs(&self) -> bool {
+        !self.menu_left_vks.is_empty() || !self.menu_right_vks.is_empty() || self.gtav_menus
+    }
+
+    fn menu_claims(&self, vk: u8) -> bool {
+        self.menu_left_vks.contains(&vk)
+            || self.menu_right_vks.contains(&vk)
+            || (self.gtav_menus
+                && (GTAV_MENU_KEYS.iter().any(|&(k, _)| k == vk) || vk == GTAV_MENU_LT || vk == GTAV_MENU_RT))
+    }
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -928,10 +1032,16 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             buttons.push((vk, X));
         }
     }
-    buttons.push((b'1', UP));
-    buttons.push((b'2', DOWN));
-    buttons.push((b'3', LEFT));
-    buttons.push((b'4', RIGHT));
+    let number_dpad = !custom
+        .get("number_keys")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("none") || v.trim() == "0");
+    if number_dpad {
+        buttons.push((b'1', UP));
+        buttons.push((b'2', DOWN));
+        buttons.push((b'3', LEFT));
+        buttons.push((b'4', RIGHT));
+    }
+    let option_is = |key: &str, value: &str| custom.get(key).is_some_and(|v| v.trim().eq_ignore_ascii_case(value));
 
     let single_key = |names: &[&str], default: u8| -> u8 {
         for &name in names {
@@ -984,6 +1094,17 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             fire: optional_keys(&["flight_fire", "flightfire"]),
             gear: optional_keys(&["flight_gear", "flightgear"]),
         },
+        menu_left_vks: optional_keys(&["menu_tab_left"]),
+        menu_right_vks: optional_keys(&["menu_tab_right"]),
+        gtav_menus: option_is("menu_layout", "gtav"),
+        headlights_bit: if option_is("headlights_button", "b") { B } else { X },
+        number_dpad,
+        gtav_wheel: option_is("wheel", "gtav"),
+        flight_yaw_steers: option_is("flight_yaw_steers", "1"),
+        bicycle_front_brake_vks: optional_keys(&["bicycle_front_brake"]),
+        parachute_open_vks: optional_keys(&["parachute_open"]),
+        parachute_brake_left_vks: optional_keys(&["parachute_brake_left"]),
+        parachute_brake_right_vks: optional_keys(&["parachute_brake_right"]),
     }
 }
 
@@ -1184,6 +1305,13 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
+        let puzzle_assist = custom.get("puzzle_assist").map(|v| on_off(v)).unwrap_or(true);
+        let puzzle_trigger_ms = custom
+            .get("puzzle_trigger_ms")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(crate::puzzle::DEFAULT_TRIGGER_MS);
+        crate::puzzle::set_trigger_ms(puzzle_trigger_ms);
+        PUZZLE_ASSIST.store(puzzle_assist, Ordering::Relaxed);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
@@ -1991,6 +2119,315 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     ]
 }
 
+/// The keys each prompt context names (`larp_game::prompts::use_context_keys`):
+/// the menus' and the phone's, and the driver's / pilot's seat's when
+/// keyboard driving / flight keys are on.
+pub fn context_keys() -> Vec<(larp_game::prompts::Context, Vec<(larp_core::pad::PadControl, Vec<u8>)>)> {
+    use larp_game::prompts::Context;
+    let cfg = load_config();
+    let mut out = vec![
+        (Context::Menu, menu_bound_keys_of(&cfg)),
+        (Context::Phone, phone_bound_keys_of(&cfg)),
+    ];
+    if KEYBOARD_DRIVING.load(Ordering::Relaxed) {
+        out.push((Context::Vehicle, vehicle_bound_keys_of(&cfg)));
+        out.push((Context::Bicycle, bicycle_bound_keys_of(&cfg)));
+    }
+    if cfg.flight.any() {
+        out.push((Context::Flight, flight_bound_keys_of(&cfg)));
+    }
+    if cfg.parachute_keys() {
+        out.push((Context::Parachute, parachute_bound_keys_of(&cfg)));
+    }
+    out
+}
+
+/// Skydiving / under a parachute, as `eval_parachute_buttons` reads the
+/// keys: A the open keys and LMB (F names it, as GTA V's deploy), Y the
+/// open keys (detach), LT / RT the brake keys, RB LMB.
+fn parachute_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let free = Bindings {
+        buttons: cfg.buttons.iter().copied().filter(|&(vk, _)| !cfg.parachute_claims(vk)).collect(),
+        ..cfg.clone()
+    };
+    let mut keys = bound_keys_of(&free);
+    let mut open = cfg.parachute_open_vks.clone();
+    open.push(0x01);
+    put_first(&mut keys, C::A, &open);
+    put_first(&mut keys, C::Y, &cfg.parachute_open_vks);
+    put_first(&mut keys, C::RightShoulder, &[0x01]);
+    set_keys(&mut keys, C::LeftTrigger, &cfg.parachute_brake_left_vks);
+    set_keys(&mut keys, C::RightTrigger, &cfg.parachute_brake_right_vks);
+    keys
+}
+
+/// Whether a parachute key is bound (`parachute_open` / `_brake_left` /
+/// `_brake_right`): `crate::vehicle` then reads the player's parachute.
+pub fn parachute_keys_wanted() -> bool {
+    mnk_enabled() && load_config().parachute_keys()
+}
+
+/// Where prompts are shown now, as the keys are read (`mnk_pad`): 0 play,
+/// 1 a menu, 3 the driver's seat, 4 the pilot's seat (`prompts::Context`).
+static PROMPT_CONTEXT: AtomicU8 = AtomicU8::new(0);
+
+/// The prompt context the keys are read in now (`crate::promptsremap`).
+pub fn prompt_context() -> larp_game::prompts::Context {
+    larp_game::prompts::Context::from_u8(PROMPT_CONTEXT.load(Ordering::Relaxed))
+}
+
+/// `keys` with `first` put in front of `control`'s keys (each once).
+fn put_first(
+    keys: &mut [(larp_core::pad::PadControl, Vec<u8>)],
+    control: larp_core::pad::PadControl,
+    first: &[u8],
+) {
+    if let Some((_, list)) = keys.iter_mut().find(|(c, _)| *c == control) {
+        let mut front: Vec<u8> = Vec::new();
+        for &vk in first {
+            if vk != 0 && !front.contains(&vk) {
+                front.push(vk);
+            }
+        }
+        for &vk in list.iter() {
+            if !front.contains(&vk) {
+                front.push(vk);
+            }
+        }
+        *list = front;
+    }
+}
+
+/// `control`'s keys set to `keys` (each once, none zero).
+fn set_keys(
+    keys: &mut [(larp_core::pad::PadControl, Vec<u8>)],
+    control: larp_core::pad::PadControl,
+    to: &[u8],
+) {
+    if let Some((_, list)) = keys.iter_mut().find(|(c, _)| *c == control) {
+        list.clear();
+        for &vk in to {
+            if vk != 0 && !list.contains(&vk) {
+                list.push(vk);
+            }
+        }
+    }
+}
+
+/// The phone's (and a menu input's out of menus): [`bound_keys`] with Enter
+/// for A, Backspace for B and the arrows for the D-pad first.
+fn phone_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let mut keys = bound_keys_of(cfg);
+    for (control, first) in [
+        (C::A, 0x0D),
+        (C::B, 0x08),
+        (C::Up, 0x26),
+        (C::Down, 0x28),
+        (C::Left, 0x25),
+        (C::Right, 0x27),
+    ] {
+        if keys.iter().any(|(c, list)| *c == control && list.contains(&first)) {
+            put_first(&mut keys, control, &[first]);
+        }
+    }
+    keys
+}
+
+/// The driver's seat with keyboard driving, as `eval_buttons` (driving) and
+/// `apply_driving_overrides` read the keys: W / S the triggers, Shift / Ctrl
+/// the left stick, the handbrake A, horn / radio / headlights LS / D-pad
+/// Left / B, LMB RB.
+fn vehicle_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let wheel_key = |vk: u8| {
+        cfg.horn_vks.contains(&vk) || cfg.radio_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)
+    };
+    let free = Bindings {
+        buttons: cfg
+            .buttons
+            .iter()
+            .copied()
+            .filter(|&(vk, _)| {
+                !lean_key(vk) && !(cfg.handbrake_vk != 0 && vk == cfg.handbrake_vk) && !wheel_key(vk)
+            })
+            .collect(),
+        ..cfg.clone()
+    };
+    let mut keys = bound_keys_of(&free);
+    put_first(&mut keys, C::A, &[cfg.handbrake_vk]);
+    put_first(&mut keys, C::LeftStick, &cfg.horn_vks);
+    put_first(&mut keys, C::Left, &cfg.radio_vks);
+    if cfg.headlights_bit == X {
+        // The Classic scheme's X at the wheel: headlights (tap), duck (hold).
+        put_first(&mut keys, C::X, &cfg.headlights_vks);
+    } else {
+        // Headlights after the play keys of B (R): R lights them too.
+        let b_play: Vec<u8> =
+            keys.iter().find(|(c, _)| *c == C::B).map(|(_, l)| l.clone()).unwrap_or_default();
+        set_keys(&mut keys, C::B, &[b_play, cfg.headlights_vks.clone()].concat());
+    }
+    put_first(&mut keys, C::RightShoulder, &[0x01]);
+    set_keys(&mut keys, C::RightTrigger, &[cfg.move_up.clone(), vec![cfg.right_trigger_vk]].concat());
+    set_keys(&mut keys, C::LeftTrigger, &[cfg.move_down.clone(), vec![cfg.left_trigger_vk]].concat());
+    set_keys(&mut keys, C::LeftStickUp, &[0x10]);
+    set_keys(&mut keys, C::LeftStickDown, &[0x11]);
+    keys
+}
+
+/// The pilot's seat with flight keys, as `eval_flight_buttons` and
+/// `apply_flight_overrides` read them: a flight key does only its flying.
+fn flight_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let f = &cfg.flight;
+    let free = Bindings {
+        buttons: cfg.buttons.iter().copied().filter(|&(vk, _)| !f.claims(vk)).collect(),
+        focus_vks: cfg.focus_vks.iter().copied().filter(|&vk| !f.claims(vk)).collect(),
+        ..cfg.clone()
+    };
+    let mut keys = bound_keys_of(&free);
+    put_first(&mut keys, C::X, &f.yaw_left);
+    put_first(&mut keys, C::B, &f.yaw_right);
+    put_first(&mut keys, C::RightShoulder, &f.fire);
+    // The gear first (G in GTA V); Ctrl, L3 on foot, lowers it as well.
+    put_first(&mut keys, C::LeftStick, &f.gear);
+    put_first(&mut keys, C::RightTrigger, &f.throttle_up);
+    put_first(&mut keys, C::LeftTrigger, &f.throttle_down);
+    let stick = |flight: &[u8], move_keys: &[u8]| -> Vec<u8> {
+        let mut list = flight.to_vec();
+        list.extend(move_keys.iter().copied().filter(|&vk| !f.claims(vk)));
+        list
+    };
+    set_keys(&mut keys, C::LeftStickUp, &stick(&f.pitch_down, &cfg.move_up));
+    set_keys(&mut keys, C::LeftStickDown, &stick(&f.pitch_up, &cfg.move_down));
+    let (mut left, mut right) = (stick(&f.roll_left, &cfg.move_left), stick(&f.roll_right, &cfg.move_right));
+    if cfg.flight_yaw_steers {
+        left.extend(&f.yaw_left);
+        right.extend(&f.yaw_right);
+    }
+    set_keys(&mut keys, C::LeftStickLeft, &left);
+    set_keys(&mut keys, C::LeftStickRight, &right);
+    // Leaving the aircraft: F first, as GTA V names it (E acts as well).
+    put_first(&mut keys, C::Y, &[b'F']);
+    keys
+}
+
+fn menu_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    bound_keys_of(cfg)
+        .into_iter()
+        .map(|(control, keys)| {
+            let tabs: &[u8] = match control {
+                C::LeftShoulder => &cfg.menu_left_vks,
+                C::RightShoulder => &cfg.menu_right_vks,
+                _ => &[],
+            };
+            let first: &[u8] = match control {
+                C::A => &[0x0D],
+                C::B => &[0x08],
+                C::Up => &[0x26],
+                C::Down => &[0x28],
+                C::Left => &[0x25],
+                C::Right => &[0x27],
+                _ => &[],
+            };
+            let mut out: Vec<u8> = tabs.to_vec();
+            // GTA V's frontend keys first (Caps Lock after the play keys of
+            // View: V names it as well and V is the icon play draws).
+            if cfg.gtav_menus {
+                for (vk, bit) in GTAV_MENU_KEYS {
+                    if bit_control(bit) == Some(control) && vk != 0x14 && !matches!(vk, 0xA0..=0xA3) && !out.contains(&vk) {
+                        out.push(vk);
+                    }
+                }
+            }
+            for &vk in first {
+                if keys.contains(&vk) && !out.contains(&vk) {
+                    out.push(vk);
+                }
+            }
+            for &vk in &keys {
+                // The mouse buttons stay the triggers in a menu.
+                let kept = !cfg.menu_claims(vk) || matches!(vk, 0x01 | 0x02);
+                if kept && !out.contains(&vk) {
+                    out.push(vk);
+                }
+            }
+            if cfg.gtav_menus {
+                let more: &[u8] = match control {
+                    C::View => &[0x14],
+                    C::LeftTrigger => &[GTAV_MENU_LT],
+                    C::RightTrigger => &[GTAV_MENU_RT],
+                    _ => &[],
+                };
+                for &vk in more {
+                    if !out.contains(&vk) {
+                        out.push(vk);
+                    }
+                }
+            }
+            (control, out)
+        })
+        .collect()
+}
+
+/// The pad control a button bit is.
+fn bit_control(bit: u32) -> Option<larp_core::pad::PadControl> {
+    use larp_core::pad::PadControl as C;
+    Some(match bit {
+        A => C::A,
+        B => C::B,
+        X => C::X,
+        Y => C::Y,
+        LEFT_SHOULDER => C::LeftShoulder,
+        RIGHT_SHOULDER => C::RightShoulder,
+        LEFT_STICK => C::LeftStick,
+        RIGHT_STICK => C::RightStick,
+        UP => C::Up,
+        DOWN => C::Down,
+        LEFT => C::Left,
+        RIGHT => C::Right,
+        MENU => C::Menu,
+        VIEW => C::View,
+        _ => return None,
+    })
+}
+
+/// A bicycle's (keyboard driving, the title's Classic scheme): A pedals
+/// (W), X bunnyhops (Space), LT / RT the rear / front brakes (S / the
+/// front brake keys), L3 the bell (the horn keys), LMB the attack (RB).
+fn bicycle_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let free = Bindings {
+        buttons: cfg
+            .buttons
+            .iter()
+            .copied()
+            .filter(|&(vk, _)| {
+                !lean_key(vk)
+                    && !cfg.bicycle_front_brake_vks.contains(&vk)
+                    && !cfg.horn_vks.contains(&vk)
+                    && !cfg.headlights_vks.contains(&vk)
+            })
+            .collect(),
+        ..cfg.clone()
+    };
+    let mut keys = bound_keys_of(&free);
+    put_first(&mut keys, C::A, &cfg.move_up);
+    put_first(&mut keys, C::LeftStick, &cfg.horn_vks);
+    put_first(&mut keys, C::RightShoulder, &[0x01]);
+    set_keys(&mut keys, C::LeftTrigger, &[cfg.move_down.clone(), vec![cfg.left_trigger_vk]].concat());
+    let mut front = cfg.bicycle_front_brake_vks.clone();
+    front.push(cfg.right_trigger_vk);
+    set_keys(&mut keys, C::RightTrigger, &front);
+    set_keys(&mut keys, C::LeftStickUp, &[0x10]);
+    set_keys(&mut keys, C::LeftStickDown, &[0x11]);
+    keys
+}
+
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
@@ -2088,6 +2525,12 @@ pub fn keyboard_driving_wanted() -> bool {
 /// `crate::vehicle` then reads where the player sits.
 pub fn flight_keys_wanted() -> bool {
     mnk_enabled() && load_config().flight.any()
+}
+
+/// Whether a menu tab key is bound (`menu_tab_left` / `menu_tab_right`):
+/// `crate::vehicle` then reads whether a menu is up.
+pub fn menu_tabs_wanted() -> bool {
+    mnk_enabled() && load_config().menu_tabs()
 }
 
 /// Whether the mouse's vertical look is inverted (`invert_y`).
@@ -3020,7 +3463,7 @@ fn eval_buttons(
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
-            buttons |= X;
+            buttons |= cfg.headlights_bit;
         }
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
@@ -3113,6 +3556,10 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// `flight_mouse` / `LARP_FLIGHT_MOUSE` (off by default): in the pilot's seat
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
 /// instead of turning the camera, like the classic PC "mouse control for flying".
+/// `puzzle_assist` (default on; `= 0` turns it off): the mouse places the
+/// stick a puzzle reads and held mouse buttons press its triggers part-way
+/// (`crate::puzzle`).
+static PUZZLE_ASSIST: AtomicBool = AtomicBool::new(true);
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
 /// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
@@ -3180,6 +3627,139 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
     eval_buttons(&free, keys, mb_free, false, false, direct_active)
 }
 
+/// `eval_buttons` in a menu or on the map: the menu tab keys page to the
+/// previous / next tab (LB / RB) only, as Q / E do in classic PC menus.
+fn eval_menu_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active: bool) -> u32 {
+    let free = Bindings {
+        buttons: cfg.buttons.iter().copied().filter(|&(vk, _)| !cfg.menu_claims(vk)).collect(),
+        focus_vks: cfg.focus_vks.iter().copied().filter(|&vk| !cfg.menu_claims(vk)).collect(),
+        ..cfg.clone()
+    };
+    let mut mb_free = mb;
+    for (vk, bit) in [(0x04, MB_MIDDLE), (0x05, MB_X1), (0x06, MB_X2)] {
+        if cfg.menu_claims(vk) {
+            mb_free &= !bit;
+        }
+    }
+    let mut buttons = eval_buttons(&free, keys, mb_free, false, false, direct_active);
+    if any_bound_vk_held(keys, mb, &cfg.menu_left_vks) {
+        buttons |= LEFT_SHOULDER;
+    }
+    if any_bound_vk_held(keys, mb, &cfg.menu_right_vks) {
+        buttons |= RIGHT_SHOULDER;
+    }
+    if cfg.gtav_menus {
+        for (vk, bit) in GTAV_MENU_KEYS {
+            if key_held(keys, vk) {
+                buttons |= bit;
+            }
+        }
+    }
+    buttons
+}
+
+/// The pad buttons a wheel notch up / down presses. By default the D-pad's
+/// sides, always. With `wheel = gtav` as GTA V's wheel acts: the sides while
+/// a weapon / radio wheel is open (cycling it), the D-pad's up / down in a
+/// menu (scrolling) or while aiming (scope zoom in / out), nothing on the map
+/// (its own zoom) or anywhere else (the D-pad's sides toggle the radio and
+/// detonate on foot, indicate at the wheel).
+fn wheel_buttons(gtav: bool, wheel_open: bool, in_menu: bool, map_open: bool, aiming: bool) -> (u32, u32) {
+    if !gtav || wheel_open {
+        (LEFT, RIGHT)
+    } else if map_open {
+        (0, 0)
+    } else if in_menu || aiming {
+        (UP, DOWN)
+    } else {
+        (0, 0)
+    }
+}
+
+/// `eval_buttons` on a bicycle (the title's Classic scheme: A pedal, X
+/// bunnyhop, LT / RT rear / front brake, L3 bell): as at the wheel (horn,
+/// the lean keys), but the handbrake key keeps its on-foot button (Space:
+/// X, the bunnyhop), the front brake keys press nothing else, and the
+/// forward key pedals (A), as W does in GTA V.
+fn eval_bicycle_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active: bool) -> u32 {
+    let bike = Bindings {
+        buttons: cfg
+            .buttons
+            .iter()
+            .copied()
+            .filter(|&(vk, _)| !cfg.bicycle_front_brake_vks.contains(&vk))
+            .collect(),
+        handbrake_vk: 0,
+        radio_vks: Vec::new(),
+        ..cfg.clone()
+    };
+    let mut buttons = eval_buttons(&bike, keys, mb, true, false, direct_active);
+    if cfg.move_up.iter().any(|&vk| key_held(keys, vk)) {
+        buttons |= A;
+    }
+    buttons
+}
+
+/// The bicycle's triggers and left stick: S the rear brake (LT), the front
+/// brake keys RT, LMB the attack (RB, as at the wheel), W / S not the stick.
+#[allow(clippy::too_many_arguments)]
+fn apply_bicycle_overrides(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    radial_wheel_active: bool,
+    buttons: &mut u32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+    left_y: &mut f32,
+) {
+    let on = |held: bool| if held { 1.0 } else { 0.0 };
+    *left_trigger = on(cfg.move_down.iter().any(|&vk| key_held(keys, vk)) || bound_vk_held(keys, mb, cfg.left_trigger_vk));
+    *right_trigger = on(any_bound_vk_held(keys, mb, &cfg.bicycle_front_brake_vks)
+        || bound_vk_held(keys, mb, cfg.right_trigger_vk));
+    if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        *buttons |= RIGHT_SHOULDER;
+    }
+    // Shift / Ctrl lean forward / back (the stick's up / down), as at the wheel.
+    *left_y = on(key_held(keys, 0x10)) - on(key_held(keys, 0x11));
+}
+
+/// `eval_buttons` skydiving or under a parachute: the open keys press A and
+/// Y (GTA V's F opens, then detaches), LMB A and RB (opens, then fires),
+/// the brake keys nothing else (their triggers are set by `mnk_pad`).
+fn eval_parachute_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active: bool) -> u32 {
+    let free = Bindings {
+        buttons: cfg.buttons.iter().copied().filter(|&(vk, _)| !cfg.parachute_claims(vk)).collect(),
+        focus_vks: cfg.focus_vks.iter().copied().filter(|&vk| !cfg.parachute_claims(vk)).collect(),
+        ..cfg.clone()
+    };
+    let mut buttons = eval_buttons(&free, keys, mb, false, false, direct_active);
+    if any_bound_vk_held(keys, mb, &cfg.parachute_open_vks) {
+        buttons |= A | Y;
+    }
+    if mb & MB_LEFT != 0 {
+        buttons |= A | RIGHT_SHOULDER;
+    }
+    buttons
+}
+
+/// The parachute's brakes (LT / RT): only the brake keys, no mouse button.
+fn parachute_triggers(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (f32, f32) {
+    let on = |held: bool| if held { 1.0 } else { 0.0 };
+    (
+        on(any_bound_vk_held(keys, mb, &cfg.parachute_brake_left_vks)),
+        on(any_bound_vk_held(keys, mb, &cfg.parachute_brake_right_vks)),
+    )
+}
+
+/// The menus' triggers with `menu_layout = gtav`: Page Down / Up (LT / RT).
+fn gtav_menu_triggers(cfg: &Bindings, keys: &[KeyState]) -> (bool, bool) {
+    (
+        cfg.gtav_menus && key_held(keys, GTAV_MENU_LT),
+        cfg.gtav_menus && key_held(keys, GTAV_MENU_RT),
+    )
+}
+
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
 /// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
 /// the landing gear). Move keys that are not flight
@@ -3201,7 +3781,9 @@ fn apply_flight_overrides(
     let free = |vks: &[u8]| -> f32 {
         if vks.iter().any(|&vk| !f.claims(vk) && bound_vk_held(keys, mb, vk)) { 1.0 } else { 0.0 }
     };
-    *left_x = (held(&f.roll_right) - held(&f.roll_left) + free(&cfg.move_right) - free(&cfg.move_left)).clamp(-1.0, 1.0);
+    let steer = if cfg.flight_yaw_steers { held(&f.yaw_right) - held(&f.yaw_left) } else { 0.0 };
+    *left_x = (held(&f.roll_right) - held(&f.roll_left) + steer + free(&cfg.move_right) - free(&cfg.move_left))
+        .clamp(-1.0, 1.0);
     *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&cfg.move_up) - free(&cfg.move_down)).clamp(-1.0, 1.0);
     *right_trigger = right_trigger.max(held(&f.throttle_up));
     *left_trigger = left_trigger.max(held(&f.throttle_down));
@@ -3288,15 +3870,54 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
+    // A pause / shop / front-end menu or the map: no seat keys there (the
+    // title's pause flags stay down in its pause menu, so the seat would
+    // still read the driver's), and the menu tab keys page tabs.
+    crate::mousehook::log_ui_changes();
+    let other_menu = map_open || crate::vehicle::menu_up();
+    // Asked each poll, even on the map: it notes what leaves a held item's screen.
+    let hud_menu = crate::mousehook::is_menu_shown(other_menu);
+    let menu_shown = other_menu || hud_menu;
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
+    let seat = if !force_on_foot
+        && !menu_shown
+        && (crate::vehicle::keyboard_driving() || cfg.flight.any())
+    {
         crate::vehicle::seat()
     } else {
         crate::vehicle::Seat::None
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let cycling = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Cyclist;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    // Skydiving or under a parachute (on foot, the parachute keys bound).
+    let parachuting = !menu_shown
+        && !force_on_foot
+        && seat == crate::vehicle::Seat::None
+        && cfg.parachute_keys()
+        && crate::vehicle::parachuting();
+    static WAS_PARACHUTING: AtomicBool = AtomicBool::new(false);
+    if WAS_PARACHUTING.swap(parachuting, Ordering::Relaxed) != parachuting {
+        tracing::info!(parachuting, "mouse & keyboard: parachute keys (F open / detach, Q / E brakes)");
+    }
+    // The prompts name the keys of where they are read now.
+    PROMPT_CONTEXT.store(
+        if menu_shown {
+            larp_game::prompts::Context::Menu
+        } else if parachuting {
+            larp_game::prompts::Context::Parachute
+        } else if driving {
+            larp_game::prompts::Context::Vehicle
+        } else if cycling {
+            larp_game::prompts::Context::Bicycle
+        } else if flying {
+            larp_game::prompts::Context::Flight
+        } else {
+            larp_game::prompts::Context::Play
+        } as u8,
+        Ordering::Relaxed,
+    );
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
@@ -3311,8 +3932,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
     // mouse places that stick, and it stays where the mouse leaves it.
     let drag_ok = captured && !map_open;
-    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    // A puzzle reading a lock-pick stick (`crate::puzzle`): the mouse places that
+    // stick as a puzzle drag does, with no key held; the move keys keep the left one.
+    let puzzle = if drag_ok && !menu_shown && PUZZLE_ASSIST.load(Ordering::Relaxed) {
+        crate::puzzle::poll()
+    } else {
+        crate::puzzle::Puzzle::default()
+    };
+    let moving = on_any(&cfg.move_up) + on_any(&cfg.move_down) + on_any(&cfg.move_left) + on_any(&cfg.move_right) > 0.0;
+    let left_drag_held =
+        drag_ok && (any_bound_vk_held(keys, mb, &cfg.left_drag_vks) || (puzzle.mouse_left() && !moving));
+    let right_drag_held = drag_ok && (any_bound_vk_held(keys, mb, &cfg.right_drag_vks) || puzzle.mouse_right());
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
@@ -3321,17 +3951,33 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    // Pause / front-end menus and the map: Q / E (menu_tab_left / _right) page tabs.
+    // In a menu the seat reads None, so this never meets driving or flying.
+    let in_menu = menu_shown && !force_on_foot && cfg.menu_tabs();
+    static WAS_MENU: AtomicBool = AtomicBool::new(false);
+    if WAS_MENU.swap(in_menu, Ordering::Relaxed) != in_menu {
+        tracing::info!(in_menu, map_open, "mouse & keyboard: menu keys (Q / E = LB / RB)");
+    }
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
+    } else if in_menu {
+        eval_menu_buttons(&cfg, keys, mb, direct_active)
+    } else if cycling {
+        eval_bicycle_buttons(&cfg, keys, mb, direct_active)
+    } else if parachuting {
+        eval_parachute_buttons(&cfg, keys, mb, direct_active)
     } else {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
+    if wheel != 0 {
+        let aiming = !driving
+            && !cycling
+            && !flying
+            && (mb & MB_RIGHT != 0 || bound_vk_held(keys, mb, cfg.left_trigger_vk));
+        let (up, down) = wheel_buttons(cfg.gtav_wheel, wheel_open, in_menu, map_open, aiming);
+        buttons |= if wheel > 0 { up } else { down };
     }
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
@@ -3342,9 +3988,33 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+    if in_menu {
+        let (lt, rt) = gtav_menu_triggers(&cfg, keys);
+        if lt {
+            left_trigger = 1.0;
+        }
+        if rt {
+            right_trigger = 1.0;
+        }
+    }
+    if parachuting {
+        // The brakes are the brake keys alone: LMB opens / fires, RMB aims nothing.
+        (left_trigger, right_trigger) = parachute_triggers(&cfg, keys, mb);
+    }
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
-    if driving {
+    if cycling {
+        apply_bicycle_overrides(
+            &cfg,
+            keys,
+            mb,
+            wheel_open,
+            &mut buttons,
+            &mut left_trigger,
+            &mut right_trigger,
+            &mut left_y,
+        );
+    } else if driving {
         apply_driving_overrides(
             &cfg,
             keys,
@@ -3367,6 +4037,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut left_x,
             &mut left_y,
         );
+    }
+
+    // A puzzle's triggers part-way (`crate::puzzle`): a held mouse button (or the
+    // trigger's key) presses its trigger down over `puzzle_trigger_ms`; let go, it
+    // comes back as slowly.
+    // A script's triggers (`SCRIPT_LT/RT`: a drill's "lightly hold", the gym's
+    // "gradually release") go part-way too, but not with a weapon out: aiming
+    // and shooting stay at once.
+    let script_part_way = puzzle.script_triggers && crate::vehicle::is_unarmed() != Some(false);
+    if puzzle.triggers || script_part_way {
+        (left_trigger, right_trigger) = crate::puzzle::trigger_ramp(left_trigger > 0.5, right_trigger > 0.5);
+    } else {
+        crate::puzzle::reset_triggers();
     }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
@@ -3408,10 +4091,28 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         let range = drag_range();
-        (
-            advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
-            advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
-        )
+        let mut left = advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y);
+        let mut right = advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y);
+        // A stick puzzle that does not read the stick the mouse holds off
+        // centre is over (`crate::puzzle::end_sticks`): the mouse turns the
+        // camera again. A drag key held is the player's own drag.
+        if puzzle.stale {
+            let off = |s: Option<(f32, f32)>| s.is_some_and(|(x, y)| x.hypot(y) > crate::puzzle::STALE_DEFLECTION);
+            let by_left = left_drag_held && !any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
+            let by_right = right_drag_held && !any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+            if (by_left && off(left)) || (by_right && off(right)) {
+                crate::puzzle::end_sticks();
+                if by_left {
+                    d.left = None;
+                    left = None;
+                }
+                if by_right {
+                    d.right = None;
+                    right = None;
+                }
+            }
+        }
+        (left, right)
     };
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
@@ -3449,6 +4150,26 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
+    }
+
+    // A held item's screen (a book held up) is put away with its back key
+    // (B, Backspace): let go, the keys are the player's again.
+    static WAS_BACK: AtomicBool = AtomicBool::new(false);
+    let back = in_menu && buttons & B != 0;
+    if WAS_BACK.swap(back, Ordering::Relaxed) && !back {
+        crate::promptsremap::held_screen_left();
+    }
+    // Walking (the move keys held over half a second) in a menu's keys: no held
+    // item is up any more (put away some other way); the keys go back to the player.
+    static WALK_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+    let walking = in_menu && left_x.hypot(left_y) > 0.5;
+    let now_ms = crate::mousehook::now_ms();
+    if !walking {
+        WALK_SINCE_MS.store(0, Ordering::Relaxed);
+    } else if WALK_SINCE_MS.load(Ordering::Relaxed) == 0 {
+        WALK_SINCE_MS.store(now_ms, Ordering::Relaxed);
+    } else if now_ms.saturating_sub(WALK_SINCE_MS.load(Ordering::Relaxed)) > 500 {
+        crate::promptsremap::held_screen_left();
     }
 
     PadState {
@@ -3897,6 +4618,17 @@ mod tests {
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
+            menu_left_vks: Vec::new(),
+            menu_right_vks: Vec::new(),
+            gtav_menus: false,
+            headlights_bit: X,
+            number_dpad: true,
+            gtav_wheel: false,
+            flight_yaw_steers: false,
+            bicycle_front_brake_vks: Vec::new(),
+            parachute_open_vks: Vec::new(),
+            parachute_brake_left_vks: Vec::new(),
+            parachute_brake_right_vks: Vec::new(),
         }
     }
 
@@ -4315,6 +5047,176 @@ mod tests {
         // Off the pilot seat nothing changes: Num8 is D-pad Up, Q is cover.
         assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, false, false, false), UP);
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn gta_v_style_flight_keys_put_throttle_on_w_s_and_attitude_on_the_numpad() {
+        let b = build_bindings(&parse_ini_text(
+            "flight_throttle_up = W\nflight_throttle_down = S\nflight_yaw_left = A\nflight_yaw_right = D\n\
+             flight_pitch_down = NUM8\nflight_pitch_up = NUM5\nflight_roll_left = NUM4\nflight_roll_right = NUM6\n\
+             flight_fire = SPACE\nflight_gear = G\n",
+        ));
+        // W is throttle (RT) only: no pitch from the move key.
+        let (_, lt, rt, lx, ly) = fly(&b, &[ks(b'W')], 0);
+        assert_eq!((lt, rt, lx, ly), (0.0, 1.0, 0.0, 0.0));
+        assert_eq!(fly(&b, &[ks(b'S')], 0).1, 1.0);
+        // A / D yaw (X / B); the numpad pitches and rolls.
+        assert_eq!(fly(&b, &[ks(b'A')], 0).0, X);
+        assert_eq!(fly(&b, &[ks(b'D')], 0).0, B);
+        assert_eq!(fly(&b, &[ks(0x68)], 0).4, 1.0);
+        assert_eq!(fly(&b, &[ks(0x65)], 0).4, -1.0);
+        assert_eq!(fly(&b, &[ks(0x64)], 0).3, -1.0);
+        assert_eq!(fly(&b, &[ks(0x66)], 0).3, 1.0);
+        // Space fires (RB), not jump (X); G is the gear (L3).
+        assert_eq!(fly(&b, &[ks(0x20)], 0).0, RIGHT_SHOULDER);
+        assert_eq!(fly(&b, &[ks(b'G')], 0).0, LEFT_STICK);
+    }
+
+    /// The prompt plan with the title's icon movie and a `controls.ini`, off
+    /// the title: `LARP_TEST_ICON_MOVIE` and `LARP_TEST_CONTROLS_INI` name
+    /// them; the table goes to `LARP_TEST_PLAN_OUT` (or the test's output).
+    #[test]
+    #[ignore = "needs the title's icon movie (LARP_TEST_ICON_MOVIE)"]
+    fn prompt_plan_with_the_titles_icon_movie() {
+        let movie = std::fs::read(std::env::var("LARP_TEST_ICON_MOVIE").unwrap()).unwrap();
+        let ini = std::fs::read_to_string(std::env::var("LARP_TEST_CONTROLS_INI").unwrap()).unwrap();
+        let cfg = build_bindings(&parse_ini_text(&ini));
+        use larp_game::prompts::Context;
+        let contexts = vec![
+            (Context::Menu, menu_bound_keys_of(&cfg)),
+            (Context::Phone, phone_bound_keys_of(&cfg)),
+            (Context::Vehicle, vehicle_bound_keys_of(&cfg)),
+            (Context::Bicycle, bicycle_bound_keys_of(&cfg)),
+            (Context::Flight, flight_bound_keys_of(&cfg)),
+            (Context::Parachute, parachute_bound_keys_of(&cfg)),
+        ];
+        let table = larp_game::prompts::describe_plan(&movie, &bound_keys_of(&cfg), &contexts).unwrap();
+        match std::env::var("LARP_TEST_PLAN_OUT") {
+            Ok(path) => std::fs::write(path, &table).unwrap(),
+            Err(_) => println!("{table}"),
+        }
+    }
+
+    #[test]
+    fn menu_prompts_show_enter_backspace_the_arrows_and_the_tab_keys() {
+        use larp_core::pad::PadControl as C;
+        let b = build_bindings(&parse_ini_text("menu_tab_left = Q\nmenu_tab_right = E\n"));
+        let menu = menu_bound_keys_of(&b);
+        assert_eq!(keys_of(&menu, C::A).first(), Some(&0x0D));
+        assert_eq!(keys_of(&menu, C::B).first(), Some(&0x08));
+        assert_eq!(keys_of(&menu, C::LeftShoulder).first(), Some(&b'Q'));
+        assert_eq!(keys_of(&menu, C::RightShoulder).first(), Some(&b'E'));
+        assert!(!keys_of(&menu, C::RightShoulder).contains(&b'Q'));
+        assert_eq!(keys_of(&menu, C::Right).first(), Some(&0x27));
+        // Play keeps its own: Shift for A, Q for RB, E for D-pad Right.
+        let play = bound_keys_of(&b);
+        assert_eq!(keys_of(&play, C::A).first(), Some(&0x10));
+        assert_eq!(keys_of(&play, C::RightShoulder).first(), Some(&b'Q'));
+        assert_eq!(keys_of(&play, C::Right).first(), Some(&b'E'));
+    }
+
+    #[test]
+    fn gtav_menus_read_the_keys_as_gta_vs_frontend_does() {
+        let b = build_bindings(&parse_ini_text("menu_layout = gtav\nmenu_tab_left = Q\nmenu_tab_right = E\n"));
+        assert!(b.menu_tabs());
+        assert_eq!(eval_menu_buttons(&b, &[ks(0x0D)], 0, false), A);
+        assert_eq!(eval_menu_buttons(&b, &[ks(0x1B)], 0, false), B, "Esc goes back");
+        assert_eq!(eval_menu_buttons(&b, &[ks(0x09)], 0, false), Y, "Tab is Y");
+        assert_eq!(eval_menu_buttons(&b, &[ks(0xA0)], 0, false), LEFT_STICK, "Shift is L3");
+        assert_eq!(eval_menu_buttons(&b, &[ks(0xA2)], 0, false), RIGHT_STICK, "Ctrl is R3");
+        assert_eq!(eval_menu_buttons(&b, &[ks(0x14)], 0, false), VIEW, "Caps Lock is View");
+        assert_eq!(eval_menu_buttons(&b, &[ks(0x2E)], 0, false), X, "Delete is X");
+        assert_eq!(gtav_menu_triggers(&b, &[ks(0x22)]), (true, false), "Page Down is LT");
+        assert_eq!(gtav_menu_triggers(&b, &[ks(0x21)]), (false, true), "Page Up is RT");
+        // Out of menus: Esc pauses, Tab the weapon wheel, Shift sprints.
+        assert_eq!(eval_buttons(&b, &[ks(0x1B)], 0, false, false, false), MENU);
+        assert_eq!(eval_buttons(&b, &[ks(0x09)], 0, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, false, false, false), A);
+    }
+
+    #[test]
+    fn a_bicycle_pedals_with_w_brakes_with_s_and_q_and_hops_with_space() {
+        let b = build_bindings(&parse_ini_text("bicycle_front_brake = Q\nhorn = E\nradio_wheel = Q\n"));
+        assert_eq!(eval_bicycle_buttons(&b, &[ks(b'W')], 0, false), A, "W pedals");
+        assert_eq!(eval_bicycle_buttons(&b, &[ks(0x20)], 0, false), X, "Space hops");
+        assert_eq!(eval_bicycle_buttons(&b, &[ks(b'Q')], 0, false), 0, "Q only brakes");
+        assert_eq!(eval_bicycle_buttons(&b, &[ks(b'E')], 0, false), LEFT_STICK, "E rings the bell");
+        let (mut buttons, mut lt, mut rt, mut ly) = (0, 0.0, 0.0, 1.0);
+        apply_bicycle_overrides(&b, &[ks(b'Q'), ks(b'S')], 0, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!((lt, rt, ly), (1.0, 1.0, 0.0), "W / S are not the stick");
+        apply_bicycle_overrides(&b, &[ks(0xA0)], 0, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(ly, 1.0, "Shift leans forward");
+    }
+
+    #[test]
+    fn yaw_keys_also_steer_the_stick_with_flight_yaw_steers() {
+        let ini = "flight_yaw_left = A\nflight_yaw_right = D\nflight_roll_left = NUM4\nflight_roll_right = NUM6\n";
+        let b = build_bindings(&parse_ini_text(&format!("{ini}flight_yaw_steers = 1\n")));
+        // A: yaw left (X) and the stick left; Num4 only the stick.
+        let (buttons, _, _, lx, _) = fly(&b, &[ks(b'A')], 0);
+        assert_eq!((buttons, lx), (X, -1.0));
+        assert_eq!(fly(&b, &[ks(0x64)], 0).0, 0);
+        assert_eq!(fly(&b, &[ks(0x64)], 0).3, -1.0);
+        // Without the option A is yaw alone.
+        let plain = build_bindings(&parse_ini_text(ini));
+        assert_eq!(fly(&plain, &[ks(b'A')], 0).3, 0.0);
+    }
+
+    #[test]
+    fn a_parachute_opens_with_f_or_lmb_and_brakes_with_q_and_e() {
+        let b = build_bindings(&parse_ini_text(
+            "enter_vehicle = E, F\ninteract = none\nparachute_open = F\nparachute_brake_left = Q\nparachute_brake_right = E\n",
+        ));
+        assert!(b.parachute_keys());
+        assert_eq!(eval_parachute_buttons(&b, &[ks(b'F')], 0, false), A | Y, "F opens, then detaches");
+        assert_eq!(eval_parachute_buttons(&b, &[], MB_LEFT, false), A | RIGHT_SHOULDER, "LMB opens, then fires");
+        assert_eq!(eval_parachute_buttons(&b, &[ks(b'Q')], 0, false), 0, "Q is no cover");
+        assert_eq!(eval_parachute_buttons(&b, &[ks(b'E')], 0, false), 0, "E is no interact");
+        assert_eq!(parachute_triggers(&b, &[ks(b'Q')], MB_RIGHT), (1.0, 0.0), "RMB brakes nothing");
+        assert_eq!(parachute_triggers(&b, &[ks(b'E')], 0), (0.0, 1.0));
+        // On foot the keys keep their own buttons.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'F')], 0, false, false, false), Y);
+    }
+
+    #[test]
+    fn the_wheel_acts_as_gta_vs_with_wheel_gtav() {
+        assert_eq!(wheel_buttons(false, false, false, false, false), (LEFT, RIGHT), "larp's default");
+        assert_eq!(wheel_buttons(true, true, false, false, false), (LEFT, RIGHT), "a wheel is open");
+        assert_eq!(wheel_buttons(true, false, true, false, false), (UP, DOWN), "a menu scrolls");
+        assert_eq!(wheel_buttons(true, false, false, false, true), (UP, DOWN), "aiming zooms");
+        assert_eq!(wheel_buttons(true, false, true, true, false), (0, 0), "the map zooms itself");
+        assert_eq!(wheel_buttons(true, false, false, false, false), (0, 0), "nothing on foot");
+    }
+
+    #[test]
+    fn headlights_press_x_in_the_classic_scheme_and_number_keys_can_be_freed() {
+        let b = build_bindings(&parse_ini_text("headlights = H, X\nheadlights_button = x\nnumber_keys = none\n"));
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(b'X')], 0, true, false, false), X);
+        assert!(!b.buttons.iter().any(|&(vk, _)| vk == b'1'));
+        let d = build_bindings(&parse_ini_text("headlights = H\n"));
+        assert_eq!(eval_buttons(&d, &[ks(b'H')], 0, true, false, false), X, "larp's default (X since #2747)");
+        let b_scheme = build_bindings(&parse_ini_text("headlights = H\nheadlights_button = b\n"));
+        assert_eq!(eval_buttons(&b_scheme, &[ks(b'H')], 0, true, false, false), B);
+        assert!(d.buttons.iter().any(|&(vk, bit)| vk == b'1' && bit == UP));
+    }
+
+    #[test]
+    fn menu_tab_keys_page_tabs_in_menus_only() {
+        let b = build_bindings(&parse_ini_text("menu_tab_left = Q\nmenu_tab_right = E\n"));
+        assert!(b.menu_tabs());
+        // In a menu Q is the previous tab (LB), not cover (RB); E is the next tab
+        // (RB), not interact (D-pad Right); Tab stays LB, Enter stays A.
+        assert_eq!(eval_menu_buttons(&b, &[ks(b'Q')], 0, false), LEFT_SHOULDER);
+        assert_eq!(eval_menu_buttons(&b, &[ks(b'E')], 0, false), RIGHT_SHOULDER);
+        assert_eq!(eval_menu_buttons(&b, &[ks(0x09)], 0, false), LEFT_SHOULDER);
+        assert_eq!(eval_menu_buttons(&b, &[ks(0x0D)], 0, false), A);
+        // Out of menus nothing changes: Q is cover, E is interact.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'E')], 0, false, false, false), RIGHT);
+        // Unbound by default: the menus read nothing.
+        assert!(!build_bindings(&HashMap::new()).menu_tabs());
     }
 
     #[test]

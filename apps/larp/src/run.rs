@@ -137,7 +137,10 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
-
+    // Turkish capitals (i -> İ, ı -> I) where the title capitalises a label,
+    // with LARP_TEXT_CASE=tr (the Turkish text patch).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::textcase::install(image.base()) };
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default), chosen once at start:
@@ -166,6 +169,18 @@ pub fn run(
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
+                // Prompts in a menu, on the phone, at the wheel and in the pilot's seat
+                // name the keys that act there (spare icons drawn with them, and a hook
+                // that shows those icons there).
+                larp_game::prompts::use_context_keys(
+                    larp_hle::modules::gameinput::mouse::context_keys(),
+                );
+                // SAFETY: the mapped title image; no title thread runs yet.
+                unsafe { larp_hle::promptsremap::install(image.base()) };
+                // Puzzles: the mouse places the stick a lock-pick puzzle reads, and held
+                // mouse buttons press a puzzle's triggers part-way (LARP_PUZZLE=0: off).
+                // SAFETY: the mapped title image; no title thread runs yet.
+                unsafe { larp_hle::puzzle::install(image.base()) };
             }
             
             if let Some(b) = build {

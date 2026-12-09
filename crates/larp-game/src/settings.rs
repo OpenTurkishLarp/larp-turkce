@@ -623,7 +623,9 @@ pub const SETTINGS: &[Setting] = &[
             c("29/30", 10.0),
         ],
         when: When::Reset,
-        env: None,
+        // Added December 2026 so a launcher can ask for the native size
+        // (`1/1`) with the upscaler off.
+        env: Some("LARP_RENDER_SCALE"),
     },
     Setting {
         key: "taa",

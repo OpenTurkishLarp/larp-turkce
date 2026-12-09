@@ -43,6 +43,8 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_SETTINGS_MENU: u32 = 0x7241_7e17; // joaat("settings_menu"): what the pause menu opens into
+const HUD_BOOT_FLOW: u32 = 0xbaab_6434; // joaat("boot_flow"): the start screens
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -94,6 +96,11 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
     static LOOK_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Milliseconds since the first call (never 0).
+pub fn now_ms() -> u64 {
+    now_us() / 1000 + 1
 }
 
 fn now_us() -> u64 {
@@ -301,6 +308,103 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
         let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
         ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
     }
+}
+
+/// Whether the title shows a menu: the HUD components `pause_menu`,
+/// `settings_menu` (what the pause menu opens into) or `boot_flow` (the
+/// start screens, where the system pause stays down), as
+/// [`is_radial_wheel_active`] reads them; and `shop_menu` while it is a menu
+/// screen (`crate::promptsremap::shop_screen`: its own prompts, tabs, accept,
+/// back, drawn since it showed): a shop's own screen (a gun shop's
+/// categories, a wardrobe, a clothes shop) is, while in a gun shop
+/// `shop_menu` comes and goes as the player walks along its walls ("E:
+/// assault rifles", a world prompt), and the keys there are the player's.
+/// Without the prompts hooked, `shop_menu` counts as before. And a held
+/// item's screen (`crate::promptsremap::held_screen`: a book or a photo held
+/// up, menu prompts with no HUD component); `other_menu`: the map or another
+/// menu of the caller's is up, which leaves such a screen.
+pub fn is_menu_shown(other_menu: bool) -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the known build; the table is checked
+    // before it is read through.
+    unsafe {
+        hud_table(base).is_some_and(|(entries, count)| {
+            let paused = [HUD_PAUSE_MENU, HUD_SETTINGS_MENU, HUD_BOOT_FLOW]
+                .into_iter()
+                .any(|hash| hud_comp_visible(base, entries, count, hash));
+            let shop = hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+            // Asked each poll, shown or not: it notes when `shop_menu` goes.
+            let screen = crate::promptsremap::shop_screen(shop, paused).unwrap_or(shop);
+            // The map and the pause menu pause the title (`sys_pause`, `user_pause`).
+            let title_paused =
+                *((base + SYS_PAUSE) as *const u8) != 0 || *((base + USER_PAUSE) as *const u8) != 0;
+            let held = crate::promptsremap::held_screen(paused || shop || other_menu || title_paused)
+                .unwrap_or(false);
+            paused || screen || held
+        })
+    }
+}
+
+/// The hashes of the HUD components shown now, sorted (for the log).
+fn shown_hud_components() -> Vec<u32> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return Vec::new();
+    }
+    // SAFETY: as in `is_menu_shown`; each entry lies in the checked table.
+    unsafe {
+        let Some((entries, count)) = hud_table(base) else {
+            return Vec::new();
+        };
+        (0..count)
+            .map(|at| ((entries + (at * 16) as u64) as *const u32).read_unaligned())
+            .filter(|&hash| hud_comp_visible(base, entries, count, hash))
+            .collect()
+    }
+}
+
+/// Logs the HUD components shown whenever that set changes (at most every
+/// 250 ms), and the title's front-end / pause flags beside them: which
+/// screen is which, for the key layer and the prompts.
+pub fn log_ui_changes() {
+    static NEXT_US: AtomicU64 = AtomicU64::new(0);
+    static LAST: Mutex<(Vec<u32>, [u8; 4])> = Mutex::new((Vec::new(), [0; 4]));
+    let now = now_us();
+    if now < NEXT_US.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT_US.store(now + 250_000, Ordering::Relaxed);
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `.data` globals of the known build.
+    let flags = unsafe {
+        [
+            *((base + UI_FRONTEND_ACTIVE) as *const u8),
+            *((base + USER_PAUSE) as *const u8),
+            *((base + MENU_PAUSE) as *const u8),
+            *((base + SYS_PAUSE) as *const u8),
+        ]
+    };
+    let shown = shown_hud_components();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0 == shown && last.1 == flags {
+        return;
+    }
+    let names: Vec<String> = shown.iter().map(|hash| format!("{hash:08x}")).collect();
+    tracing::info!(
+        shown = names.join(","),
+        frontend = flags[0],
+        user_pause = flags[1],
+        menu_pause = flags[2],
+        sys_pause = flags[3],
+        "ui: HUD components shown"
+    );
+    *last = (shown, flags);
 }
 
 /// Whether the title shows its weapon / equipment / radio wheel

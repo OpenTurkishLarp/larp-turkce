@@ -198,6 +198,13 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         VK_DOWN => "\u{2193}",
         0x2D => "Ins",
         0x2E => "Del",
+        0x60..=0x69 => {
+            const NUMPAD: [&str; 10] =
+                ["Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9"];
+            NUMPAD[usize::from(virtual_key - 0x60)]
+        }
+        0x6B => "Num+",
+        0x6D => "Num-",
         0x70 => "F1",
         0x71 => "F2",
         0x72 => "F3",
@@ -248,6 +255,369 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+/// Where a prompt is shown, for the keys it names: the mouse and keyboard
+/// layer presses other keys for a pad button in a menu, at the wheel or in
+/// the pilot's seat than on foot (`larp_hle`'s prompt hook says which).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Context {
+    /// On foot, and anything not below: the bound keys ([`use_bound_keys`]).
+    Play = 0,
+    /// A pause, settings or start menu, or the map: Enter, Backspace, the menu tab keys.
+    Menu = 1,
+    /// The phone, or a menu input shown in play: Enter, Backspace, the arrows.
+    Phone = 2,
+    /// The driver's seat with keyboard driving.
+    Vehicle = 3,
+    /// The pilot's seat with flight keys.
+    Flight = 4,
+    /// A bicycle with keyboard driving.
+    Bicycle = 5,
+    /// Skydiving or under a parachute, with parachute keys.
+    Parachute = 6,
+}
+
+const CONTEXTS: usize = 7;
+
+impl Context {
+    pub const ALL: [Context; CONTEXTS] = [
+        Context::Play,
+        Context::Menu,
+        Context::Phone,
+        Context::Vehicle,
+        Context::Flight,
+        Context::Bicycle,
+        Context::Parachute,
+    ];
+
+    pub fn from_u8(value: u8) -> Context {
+        Context::ALL.get(usize::from(value)).copied().unwrap_or(Context::Play)
+    }
+}
+
+/// Each context's keys but play's, as [`use_bound_keys`] takes them.
+static CONTEXT_KEYS: OnceLock<Vec<(Context, Vec<(PadControl, Vec<u8>)>)>> = OnceLock::new();
+
+/// Has the prompts of each context name that context's keys. Called before
+/// the hook is placed; `false` when keys were given already.
+pub fn use_context_keys(keys: Vec<(Context, Vec<(PadControl, Vec<u8>)>)>) -> bool {
+    CONTEXT_KEYS.set(keys).is_ok()
+}
+
+/// Icons the title has twice (the same controls, drawn alike as key caps),
+/// with the twin each stands for: free to show another context's keys.
+/// The right stick's are the mouse's: they keep a picture, and stand for
+/// the stick's picture of all four directions.
+const SPARE_ICONS: [(u32, u32); 11] = [
+    (9, 8),
+    (20, 17),
+    (58, 17),
+    (29, 26),
+    (59, 26),
+    (21, 26),
+    (22, 26),
+    (23, 26),
+    (24, 26),
+    (27, 26),
+    (28, 26),
+];
+
+/// The order icons get their context labels in, the most shown first (a
+/// spare icon goes to the first that needs one).
+const PLAN_ORDER: [u32; 27] = [
+    30, 31, 34, 36, 7, 6, 4, 5, 16, 25, 32, 33, 35, 37, 38, 39, 12, 13, 14, 15, 11, 10, 18, 19, 8, 17,
+    26,
+];
+
+/// What each context's prompts show instead of the play icons: an icon is
+/// sent on to another that is drawn with the keys of that context (one
+/// whose play keys are those, or a spare icon drawn with them).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    /// Per context, the icon shown for each icon asked for (below 64).
+    shown: [[u8; 64]; CONTEXTS],
+    /// The spare icons in use and the keys each is drawn with.
+    spares: Vec<(u32, Vec<&'static str>)>,
+    /// What no icon could show: (context, icon asked for).
+    unplaced: Vec<(Context, u32)>,
+}
+
+impl Plan {
+    /// The icon to show for `icon`, asked for in `context`.
+    pub fn shown(&self, context: Context, icon: u32) -> u32 {
+        usize::try_from(icon)
+            .ok()
+            .and_then(|at| self.shown[context as usize].get(at))
+            .map_or(icon, |&to| u32::from(to))
+    }
+
+    fn spare_labels(&self, icon: u32) -> Option<&[&'static str]> {
+        self.spares.iter().find(|(spare, _)| *spare == icon).map(|(_, keys)| keys.as_slice())
+    }
+}
+
+/// The plan the icon movie was drawn with; none until it is drawn.
+static PLAN: OnceLock<Plan> = OnceLock::new();
+
+/// The icon to show for `icon` asked for in `context`: `icon` until the icon
+/// movie is drawn with context keys.
+pub fn icon_for(context: Context, icon: u32) -> u32 {
+    PLAN.get().map_or(icon, |plan| plan.shown(context, icon))
+}
+
+/// For checking a plan off the title (a test with the title's icon movie and
+/// a `controls.ini`): each context's icons as the plan shows them, one line
+/// per icon whose keys differ from play's: `context: icon (controls) play
+/// label -> shown icon label`, then the spare icons and what is unplaced.
+/// The labels are drawn with the host's fonts, as in play.
+#[cfg(windows)]
+pub fn describe_plan(
+    movie: &[u8],
+    play: &[(PadControl, Vec<u8>)],
+    contexts: &[(Context, Vec<(PadControl, Vec<u8>)>)],
+) -> Result<String, String> {
+    let fonts = font::Fonts::open();
+    let glyph = |character| fonts.glyph(character);
+    let (_, plan) = key_caps_planned(movie, &glyph, Some(play), Some(contexts))
+        .map_err(|refusal| format!("{refusal:?}"))?;
+    let plan = plan.ok_or("no plan")?;
+    let label_of = |icon: u32| -> String {
+        plan.spare_labels(icon).map_or_else(
+            || {
+                controls(icon)
+                    .and_then(|c| labels_for(Some(play), c))
+                    .map_or_else(|| "(picture)".to_owned(), |l| l.concat())
+            },
+            |l| l.concat(),
+        )
+    };
+    let mut out = String::new();
+    for &(context, ref keys) in contexts {
+        for &(icon, controls) in ICONS {
+            let shown = plan.shown(context, icon);
+            let want = labels_for(Some(keys), controls).map(|l| l.concat());
+            out.push_str(&format!(
+                "{context:?}: {icon} {controls:?} play {} -> {shown} {} (want {})\n",
+                label_of(icon),
+                label_of(shown),
+                want.unwrap_or_else(|| "-".to_owned())
+            ));
+        }
+    }
+    for (icon, keys) in &plan.spares {
+        out.push_str(&format!("spare {icon} = {}\n", keys.concat()));
+    }
+    for (context, icon) in &plan.unplaced {
+        out.push_str(&format!("unplaced {context:?} {icon}\n"));
+    }
+    Ok(out)
+}
+
+/// Short numpad names, for a label of more than one key.
+fn short(label: &'static str) -> &'static str {
+    match label {
+        "Num0" => "N0",
+        "Num1" => "N1",
+        "Num2" => "N2",
+        "Num3" => "N3",
+        "Num4" => "N4",
+        "Num5" => "N5",
+        "Num6" => "N6",
+        "Num7" => "N7",
+        "Num8" => "N8",
+        "Num9" => "N9",
+        other => other,
+    }
+}
+
+/// The plan for icons `drawable` (those the movie lets us draw), play keys
+/// `play` and the other contexts' keys `contexts`; `can_draw` says whether
+/// the font has every character of a label.
+fn plan(
+    play: Option<&[(PadControl, Vec<u8>)]>,
+    contexts: &[(Context, Vec<(PadControl, Vec<u8>)>)],
+    drawable: &HashSet<u32>,
+    can_draw: &dyn Fn(&[&str]) -> bool,
+) -> Plan {
+    let identity: [u8; 64] = std::array::from_fn(|at| at as u8);
+    let mut plan = Plan {
+        shown: [identity; CONTEXTS],
+        spares: Vec::new(),
+        unplaced: Vec::new(),
+    };
+    let is_spare = |icon: u32| SPARE_ICONS.iter().any(|&(spare, _)| spare == icon);
+    let mut free: Vec<u32> = SPARE_ICONS
+        .iter()
+        .filter(|&&(spare, twin)| drawable.contains(&spare) && controls(twin).is_some())
+        .map(|&(spare, _)| spare)
+        .collect();
+    let play_labels = |icon: u32| -> Option<Vec<&'static str>> {
+        drawable.contains(&icon).then(|| labels_for(play, controls(icon)?)).flatten()
+    };
+    let mut order: Vec<u32> = PLAN_ORDER.to_vec();
+    order.extend(ICONS.iter().map(|&(icon, _)| icon).filter(|icon| !PLAN_ORDER.contains(icon)));
+    // Whether `label` names one of the keys that press `control` in `keys`.
+    let accepts = |keys: &[(PadControl, Vec<u8>)], control: PadControl, label: &str| {
+        keys.iter()
+            .filter(|(bound_to, _)| *bound_to == control)
+            .flat_map(|(_, list)| list)
+            .filter_map(|&key| key_label(key))
+            .any(|name| name == label || short(name) == label)
+    };
+    // Whether each of `labels` names a key of the matching control of `icon`.
+    let all_accepted = |keys: &[(PadControl, Vec<u8>)], icon: u32, labels: &[&'static str]| {
+        controls(icon).is_some_and(|cs| {
+            cs.len() == labels.len() && cs.iter().zip(labels).all(|(&c, l)| accepts(keys, c, l))
+        })
+    };
+    // Each context's icons that name other keys than play's, the most shown
+    // first, so that the spare icons go to them: single buttons, then single
+    // stick directions, pairs, four directions, Start / View; the menus,
+    // the phone, the pilot's seat, the bicycle, then the driver's seat (whose
+    // stick is its lean keys, rarely prompted).
+    let class = |context: Context, icon: u32| -> u8 {
+        let stick = controls(icon).is_some_and(|cs| {
+            cs.iter().all(|c| {
+                matches!(
+                    c,
+                    PadControl::LeftStickUp
+                        | PadControl::LeftStickDown
+                        | PadControl::LeftStickLeft
+                        | PadControl::LeftStickRight
+                )
+            })
+        });
+        match icon {
+            _ if matches!(context, Context::Vehicle | Context::Bicycle) && stick => 5,
+            38 | 39 => 4,
+            8 | 9 | 17 | 20 | 26 | 29 | 58 | 59 => 3,
+            10 | 11 | 18 | 19 | 27 | 28 => 2,
+            12..=15 | 21..=24 => 1,
+            _ => 0,
+        }
+    };
+    let rank = |context: Context| match context {
+        Context::Menu => 0,
+        Context::Phone => 1,
+        Context::Flight => 2,
+        Context::Bicycle => 3,
+        Context::Parachute => 4,
+        Context::Vehicle => 5,
+        Context::Play => 6,
+    };
+    let mut wanted: Vec<(Context, &[(PadControl, Vec<u8>)], u32, Vec<&'static str>, Vec<&'static str>)> =
+        Vec::new();
+    for (context, keys) in contexts {
+        for &icon in &order {
+            if is_spare(icon) {
+                continue;
+            }
+            let Some(want) = controls(icon).and_then(|c| labels_for(Some(keys), c)) else {
+                continue;
+            };
+            let Some(have) = play_labels(icon) else {
+                continue;
+            };
+            if want != have {
+                wanted.push((*context, keys.as_slice(), icon, want, have));
+            }
+        }
+    }
+    wanted.sort_by_key(|&(context, _, icon, _, _)| (class(context, icon), rank(context)));
+    for (context, keys, icon, want, have) in wanted {
+        let want: Vec<&'static str> =
+            if want.len() > 1 { want.into_iter().map(short).collect() } else { want };
+        // Another icon, or a spare in use, already drawn with those keys.
+        let exact = ICONS
+            .iter()
+            .map(|&(other, _)| other)
+            .find(|&other| {
+                other != icon
+                    && !is_spare(other)
+                    && play_labels(other).is_some_and(|l| {
+                        let l: Vec<&'static str> =
+                            if l.len() > 1 { l.into_iter().map(short).collect() } else { l };
+                        l == want
+                    })
+            })
+            .or_else(|| plan.spares.iter().find(|(_, l)| *l == want).map(|(spare, _)| *spare));
+        // A seat's icon of several keys whose play keys act there as well
+        // keeps them: no spare for what play's icon already says rightly.
+        let seat = !matches!(context, Context::Menu | Context::Phone);
+        let keeps = seat && want.len() > 1 && all_accepted(keys, icon, &have);
+        let to = exact
+            .or_else(|| keeps.then_some(icon))
+            .or_else(|| {
+                // A spare drawn with the first keys of this context.
+                (can_draw(&want) && !free.is_empty()).then(|| {
+                    let spare = free.remove(0);
+                    plan.spares.push((spare, want.clone()));
+                    spare
+                })
+            })
+            .or_else(|| {
+                // No spare left: play's icon when its keys act here as well, else
+                // another icon (or spare) whose keys do.
+                if all_accepted(keys, icon, &have) {
+                    return Some(icon);
+                }
+                ICONS
+                    .iter()
+                    .map(|&(other, _)| other)
+                    .find(|&other| {
+                        other != icon
+                            && !is_spare(other)
+                            && play_labels(other).is_some_and(|l| all_accepted(keys, icon, &l))
+                    })
+                    .or_else(|| {
+                        plan.spares.iter().find(|(_, l)| all_accepted(keys, icon, l)).map(|(spare, _)| *spare)
+                    })
+                    .or_else(|| {
+                        // An icon of fewer of the same controls whose play keys act
+                        // here (a seat's turning stick: A / D, not W / S, which are
+                        // its gas and brake).
+                        let mine = controls(icon)?;
+                        ICONS
+                            .iter()
+                            .filter(|&&(other, cs)| {
+                                other != icon
+                                    && !is_spare(other)
+                                    && cs.len() > 1
+                                    && cs.len() < mine.len()
+                                    && cs.iter().all(|c| mine.contains(c))
+                            })
+                            .map(|&(other, _)| other)
+                            .find(|&other| {
+                                play_labels(other).is_some_and(|l| all_accepted(keys, other, &l))
+                            })
+                    })
+            });
+        match to {
+            Some(to) if to != icon => {
+                if let (Ok(from), Ok(to)) = (usize::try_from(icon), u8::try_from(to)) {
+                    if let Some(slot) = plan.shown[context as usize].get_mut(from) {
+                        *slot = to;
+                    }
+                }
+            }
+            Some(_) => {}
+            None => plan.unplaced.push((context, icon)),
+        }
+    }
+    // A spare in use stands for its twin wherever the title asks for it.
+    for &(spare, _) in &plan.spares.clone() {
+        let twin = SPARE_ICONS.iter().find(|&&(s, _)| s == spare).map_or(spare, |&(_, twin)| twin);
+        for context in Context::ALL {
+            let shown_twin = plan.shown(context, twin);
+            if let (Ok(at), Ok(to)) = (usize::try_from(spare), u8::try_from(shown_twin)) {
+                plan.shown[context as usize][at] = to;
+            }
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
     labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
@@ -502,30 +872,95 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    let Icons { movie, icons } = read_icons(movie)?;
-    // The font is asked for each character once.
-    let mut asked = HashSet::new();
-    let mut glyphs: HashMap<char, Glyph> = HashMap::new();
-    for character in icons
-        .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
-        .flatten()
-        .flat_map(str::chars)
-    {
-        if asked.insert(character)
-            && let Some(found) = glyph(character)
-        {
-            glyphs.insert(character, found);
+    let (drawn, plan) = key_caps_planned(
+        movie,
+        glyph,
+        BOUND_KEYS.get().map(Vec::as_slice),
+        CONTEXT_KEYS.get().map(Vec::as_slice),
+    )?;
+    if let Some(plan) = plan {
+        let unplaced = plan.unplaced.len();
+        let spares: Vec<String> =
+            plan.spares.iter().map(|(icon, keys)| format!("{icon}={}", keys.concat())).collect();
+        if PLAN.set(plan).is_ok() {
+            tracing::info!(
+                spares = spares.join(" "),
+                unplaced,
+                "prompts: context keys (menu, phone, vehicle, flight) planned"
+            );
         }
     }
+    Ok(drawn)
+}
+
+/// [`key_caps`] with each control labelled from `bound` (as [`labels_for`]),
+/// and, when `contexts` are given, the spare icons drawn with their keys as
+/// the returned plan has them.
+fn key_caps_planned(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    contexts: Option<&[(Context, Vec<(PadControl, Vec<u8>)>)]>,
+) -> Result<(Vec<u8>, Option<Plan>), Refusal> {
+    let input_labels = |controls: &[PadControl]| labels_for(bound, controls);
+    let Icons { movie, icons } = read_icons(movie)?;
+    // The font is asked for each character once.
+    let glyphs: std::cell::RefCell<(HashSet<char>, HashMap<char, Glyph>)> = Default::default();
+    let can_draw = |keys: &[&str]| {
+        let mut cache = glyphs.borrow_mut();
+        let mut all = !keys.is_empty();
+        for character in keys.iter().flat_map(|key| key.chars()) {
+            if cache.0.insert(character)
+                && let Some(found) = glyph(character)
+            {
+                cache.1.insert(character, found);
+            }
+            all &= cache.1.contains_key(&character);
+        }
+        all
+    };
+    let drawable: HashSet<u32> = icons
+        .iter()
+        .filter(|(number, shapes)| {
+            shapes.len() >= 2
+                && controls(*number)
+                    .and_then(input_labels)
+                    .is_none_or(|keys| can_draw(&keys))
+        })
+        .map(|&(number, _)| number)
+        .collect();
+    let plan = contexts.map(|contexts| plan(bound, contexts, &drawable, &can_draw));
+    // The right stick is the mouse: its directions' icons name it ("Fare",
+    // the word on Turkish keyboards' mouse) instead of picturing a stick whose
+    // "R" reads as the R key. Only with bound keys (mouse and keyboard).
+    let mouse: Option<Vec<&'static str>> =
+        (bound.is_some() && can_draw(&["Fare"])).then(|| vec!["Fare"]);
+    let right_stick_only = |number: u32| {
+        controls(number).is_some_and(|cs| {
+            cs.iter().all(|c| {
+                matches!(
+                    c,
+                    PadControl::RightStickUp
+                        | PadControl::RightStickDown
+                        | PadControl::RightStickLeft
+                        | PadControl::RightStickRight
+                )
+            })
+        })
+    };
     let mut bodies: Vec<ShapeBody> = Vec::new();
+    let glyphs = glyphs.into_inner().1;
     for (number, shapes) in &icons {
         // The back shape becomes the cap, the next one the label, and any
         // further ones nothing.
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let spare = plan.as_ref().and_then(|plan| plan.spare_labels(*number)).map(<[_]>::to_vec);
+        let Some(keys) = spare
+            .or_else(|| controls(*number).and_then(input_labels))
+            .or_else(|| right_stick_only(*number).then(|| mouse.clone()).flatten())
+        else {
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
@@ -543,7 +978,7 @@ pub(crate) fn key_caps(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
-    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+    Ok((movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)?, plan))
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -694,6 +1129,84 @@ mod tests {
         place, tag,
     };
     use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+
+    /// Play keys like the Modern PC default, for the plan tests.
+    fn play_keys() -> Vec<(PadControl, Vec<u8>)> {
+        use PadControl as C;
+        vec![
+            (C::A, vec![0x10, VK_RETURN]),
+            (C::B, vec![b'R', VK_BACK]),
+            (C::X, vec![0x20]),
+            (C::Y, vec![b'F']),
+            (C::Up, vec![0x26]),
+            (C::Down, vec![0x28]),
+            (C::Left, vec![0x25]),
+            (C::Right, vec![b'E', 0x27]),
+            (C::LeftShoulder, vec![0x09]),
+            (C::RightShoulder, vec![b'Q']),
+            (C::LeftStick, vec![0x11]),
+            (C::LeftTrigger, vec![0x02]),
+            (C::RightTrigger, vec![0x01]),
+            (C::LeftStickUp, vec![b'W']),
+            (C::LeftStickDown, vec![b'S']),
+            (C::LeftStickLeft, vec![b'A']),
+            (C::LeftStickRight, vec![b'D']),
+        ]
+    }
+
+    /// `keys` with `control`'s keys set to `to`.
+    fn with(mut keys: Vec<(PadControl, Vec<u8>)>, control: PadControl, to: &[u8]) -> Vec<(PadControl, Vec<u8>)> {
+        for (c, list) in &mut keys {
+            if *c == control {
+                *list = to.to_vec();
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn a_menu_prompt_names_enter_and_the_tab_keys_where_play_names_shift() {
+        use super::{Context, plan};
+        use PadControl as C;
+        let play = play_keys();
+        let menu = with(with(with(with(play.clone(), C::A, &[VK_RETURN, 0x10]), C::B, &[VK_BACK, b'R']), C::LeftShoulder, &[b'Q', 0x09]), C::RightShoulder, &[b'E']);
+        let menu = with(menu, C::Right, &[0x27]);
+        let drawable = ICONS.iter().map(|&(icon, _)| icon).collect();
+        let p = plan(Some(&play), &[(Context::Menu, menu)], &drawable, &|_: &[&str]| true);
+        // A: a spare drawn with Enter; LB: the icon play draws with Q (RB's);
+        // RB: the icon drawn with E (D-pad Right's); D-pad Right: a spare with the arrow.
+        let a = p.shown(Context::Menu, 30);
+        assert_eq!(p.spare_labels(a), Some(&["\u{21B5}"][..]));
+        assert_eq!(p.shown(Context::Menu, 34), 36);
+        assert_eq!(p.shown(Context::Menu, 36), 7);
+        assert_eq!(p.spare_labels(p.shown(Context::Menu, 7)), Some(&["\u{2192}"][..]));
+        // Play is unchanged, and a spare asked for by the title shows its twin.
+        assert_eq!(p.shown(Context::Play, 30), 30);
+        assert_eq!(p.shown(Context::Play, a), 8);
+        assert!(p.unplaced.is_empty());
+    }
+
+    #[test]
+    fn a_seat_keeps_a_play_key_that_acts_there_and_spends_no_spare_on_it() {
+        use super::{Context, plan};
+        use PadControl as C;
+        let play = play_keys();
+        // At the wheel: Space the handbrake (A), R and H the headlights (B).
+        let vehicle = with(with(play.clone(), C::A, &[0x20, VK_RETURN]), C::B, &[b'R', b'H']);
+        let drawable = ICONS.iter().map(|&(icon, _)| icon).collect();
+        let p = plan(Some(&play), &[(Context::Vehicle, vehicle)], &drawable, &|_: &[&str]| true);
+        assert_eq!(p.shown(Context::Vehicle, 30), 32, "A shows the icon drawn with Space");
+        assert_eq!(p.shown(Context::Vehicle, 31), 31, "B keeps R");
+        assert!(p.spares.is_empty());
+    }
+
+    #[test]
+    fn numpad_keys_have_labels_and_short_ones_in_a_label_of_two() {
+        assert_eq!(key_label(0x68), Some("Num8"));
+        assert_eq!(key_label(0x60), Some("Num0"));
+        assert_eq!(super::short("Num5"), "N5");
+        assert_eq!(super::short("Shift"), "Shift");
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {

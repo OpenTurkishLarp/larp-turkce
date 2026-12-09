@@ -74,6 +74,13 @@ extern "system" fn current_identifier(_: This, size: usize, buffer: *mut u8) -> 
     put_string(&identifier(), size, buffer, std::ptr::null_mut())
 }
 
+/// The user's locale the title picks its language from: `LARP_LOCALE` where set (the Turkish text
+/// patch: `pl-PL`), else `en-US`. (Added December 2026; the slot was not implemented.)
+extern "system" fn user_locale(_: This, size: usize, buffer: *mut u8) -> HRESULT {
+    let locale = super::locale::asked().unwrap_or("en-US");
+    put_string(locale, size, buffer, std::ptr::null_mut())
+}
+
 extern "system" fn is_packaged(_: This) -> bool {
     true
 }
@@ -280,7 +287,7 @@ static VTABLE: Methods<40> = Methods([
     missing::<8> as *const (),          // 0x40 update a monitor
     register_progress as *const (),     // 0x48
     missing::<10> as *const (),         // 0x50 unregister it
-    missing::<11> as *const (),         // 0x58 user locale
+    user_locale as *const (),           // 0x58 user locale (LARP_LOCALE)
     find_availability as *const (),     // 0x60
     missing::<13> as *const (),         // 0x68 enumerate chunk availability
     change_order as *const (),          // 0x70

@@ -305,6 +305,27 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     Some(copy.into_boxed_slice())
 }
 
+/// Keeps the first icon movie as the title has it, as
+/// `prompts_icon_movie.gfx` in `LARP_DATA_DIR` (when set and the file is not
+/// there yet): to read which icons it holds.
+fn save_original(original: &[u8]) {
+    static SAVED: AtomicBool = AtomicBool::new(false);
+    if SAVED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(dir) = std::env::var_os("LARP_DATA_DIR") else {
+        return;
+    };
+    let path = std::path::Path::new(&dir).join("prompts_icon_movie.gfx");
+    if path.exists() {
+        return;
+    }
+    match std::fs::write(&path, original) {
+        Ok(()) => tracing::info!(path = %path.display(), "prompts: the icon movie saved"),
+        Err(error) => tracing::warn!(%error, "prompts: the icon movie not saved"),
+    }
+}
+
 /// The redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
@@ -335,6 +356,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let warning = match style.redraw(&original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
+            save_original(&original);
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
                 return Some(redrawn);

@@ -652,10 +652,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        // `LARP_PIPELINE_SKIP_UNTIL_MADE`: a draw dropped once for the budget is
+        // dropped again (within the budget) until its pipeline is made, not
+        // waited for in full ([`skips_until_made`]).
+        let dropped_once = p.dropped_once.load(Ordering::Relaxed) && !skips_until_made(p, frame);
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            dropped_once,
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -738,6 +742,33 @@ fn quad_variant_waits() -> bool {
         }
         on
     })
+}
+
+/// `LARP_PIPELINE_SKIP_UNTIL_MADE=1` (added December 2026), with
+/// `LARP_PIPELINE_WAIT_MS`: a draw whose graphics pipeline is not made
+/// within the frame's budget is dropped at every ask, not only the first,
+/// until the worker has made it, so a pipeline the title meets for the
+/// first time in play costs its draws for a moment (the object shows late)
+/// in place of a frame of the world held for the whole compile (0.3-2.5 s
+/// measured on an RTX 5080). Lasting pipelines (dispatches, the bake) still
+/// wait. A draw is dropped this way for at most `SKIP_FRAMES` frames after
+/// its first ask; then it waits in full, as without this.
+fn skips_until_made(p: &Pending, frame: u64) -> bool {
+    const SKIP_FRAMES: u64 = 600;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PIPELINE_SKIP_UNTIL_MADE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!(
+                frames = SKIP_FRAMES,
+                "pipelines: a draw whose pipeline is being made is dropped until it is made, not waited for (LARP_PIPELINE_SKIP_UNTIL_MADE)"
+            );
+        }
+        on
+    });
+    let asked = p.asked.load(Ordering::Relaxed);
+    on && asked != u64::MAX && frame.saturating_sub(asked) < SKIP_FRAMES
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {

@@ -175,6 +175,8 @@ pub enum Seat {
     Driver,
     AircraftPilot,
     Passenger,
+    /// The rider of a bicycle (vehicle type 8).
+    Cyclist,
 }
 
 fn ptr_ok(at: u64) -> bool {
@@ -201,7 +203,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
-    if !driving && !hook_auto_center && !weapon_read && !flight_keys {
+    let menu_tabs = mouse::menu_tabs_wanted();
+    let parachute = mouse::parachute_keys_wanted();
+    if !driving && !hook_auto_center && !weapon_read && !flight_keys && !menu_tabs && !parachute {
         return;
     }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
@@ -372,6 +376,24 @@ pub fn playing() -> bool {
     base != 0 && in_play(base)
 }
 
+/// A pause or front-end menu is up (the title's UI flags that `in_play`
+/// reads); false when the build is unknown or no feature here is on. In
+/// the pause / settings menus and on the map only the system pause is up
+/// (1), the other flags stay down (7 December, the log of a run).
+pub fn menu_up() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `.data` globals of the 1.0.2.1 image.
+    unsafe {
+        *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+    }
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
 /// feature nor another reader ([`know_image`]) is on.
 pub fn seat() -> Seat {
@@ -393,6 +415,8 @@ pub fn seat() -> Seat {
                     Some(veh) if is_driver_of(base, veh, player) => {
                         if is_aircraft(veh) {
                             Seat::AircraftPilot
+                        } else if vehicle_type(veh) == Some(VEH_TYPE_BICYCLE) {
+                            Seat::Cyclist
                         } else {
                             Seat::Driver
                         }
@@ -645,6 +669,174 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
     }
 }
 
+/// The ped's task component (the component `PED_COMP_VEH_ALT` reads): its
+/// task tree at `+0x660` (the active slot at `+0x10`, root tasks from `+0x20`).
+const PED_COMP_TASKS: usize = 0x46;
+const TASK_TREE_OFF: u64 = 0x660;
+/// A task's type: the low 11 bits of `+0xd0`, signed; its children: a count
+/// at `+0x68`, pointers from `+0x20` (`0x144f3eaa0`).
+const TASK_TYPE_OFF: u64 = 0xd0;
+const TASK_CHILD_COUNT_OFF: u64 = 0x68;
+const TASK_CHILDREN_OFF: u64 = 0x20;
+/// The parachute task (`GET_PED_PARACHUTE_STATE`, `0x142145540`: type 0x44).
+const TASK_PARACHUTE: i32 = 0x44;
+/// The ped's state set (component 0x0c, `+0x40`): a hash map whose key
+/// 0x7ec1e531 is the skydiving free fall (`IS_PED_IN_PARACHUTE_FREE_FALL`,
+/// `0x144ead890` / `0x140066b50`).
+const PED_COMP_STATES: usize = 0x0c;
+const STATE_SET_OFF: u64 = 0x40;
+const STATE_FREE_FALL: u32 = 0x7ec1_e531;
+
+/// Whether the task tree at `tree` runs a task of type `wanted` (depth-first,
+/// bounded, every pointer checked).
+///
+/// # Safety
+/// `tree` may be any value.
+unsafe fn has_task(tree: u64, wanted: i32) -> bool {
+    if !ptr_ok(tree) {
+        return false;
+    }
+    // SAFETY: pointer-checked reads of the title's task tree.
+    unsafe {
+        let slot = ((tree + 0x10) as *const u32).read_unaligned();
+        if slot >= 16 {
+            return false;
+        }
+        let root = ((tree + 0x20 + u64::from(slot) * 8) as *const u64).read_unaligned();
+        let mut stack = [0u64; 64];
+        let mut depth = 1;
+        stack[0] = root;
+        let mut seen = 0;
+        while depth > 0 {
+            depth -= 1;
+            let task = stack[depth];
+            seen += 1;
+            if seen > 256 || !ptr_ok(task) {
+                continue;
+            }
+            let raw = ((task + TASK_TYPE_OFF) as *const i32).read_unaligned();
+            if (raw << 21) >> 21 == wanted {
+                return true;
+            }
+            let count = ((task + TASK_CHILD_COUNT_OFF) as *const i32).read_unaligned();
+            if (1..=16).contains(&count) {
+                for at in 0..count as u64 {
+                    if depth < stack.len() {
+                        stack[depth] = ((task + TASK_CHILDREN_OFF + at * 8) as *const u64).read_unaligned();
+                        depth += 1;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// The byte the title's state set at `set` holds for `key`, if it holds it
+/// (its open-addressing map of 16-slot groups of 0xd0 bytes: 16 control
+/// bytes, then 12-byte entries of a 64-bit key, a value byte, a set flag).
+///
+/// # Safety
+/// `set` may be any value.
+unsafe fn state_value(set: u64, key: u32) -> Option<u8> {
+    const MUL: u64 = 0x9ddf_ea08_eb38_2d69;
+    if !ptr_ok(set & !7) {
+        return None;
+    }
+    // SAFETY: pointer-checked reads of the title's map.
+    unsafe {
+        let groups = ((set + 0x1850) as *const i32).read_unaligned();
+        if groups <= 0 || groups > 1 << 16 || groups & (groups - 1) != 0 {
+            return None;
+        }
+        let buckets = ((set + 0x1860) as *const u64).read_unaligned();
+        if !ptr_ok(buckets) {
+            return None;
+        }
+        let h = u64::from(key);
+        let a = ((h & 0xffff_ffff).wrapping_add(0x651e_95c4_d06f_bfb1) ^ (h >> 32)).wrapping_mul(MUL);
+        let b = ((a >> 47) ^ (h >> 32) ^ a).wrapping_mul(MUL);
+        let c = (((b >> 47) as u32) ^ (b as u32)).wrapping_mul(MUL as u32);
+        let control = (c & 0x7f) as u8;
+        let mut group = c >> 7;
+        for _ in 0..groups {
+            group &= groups as u32 - 1;
+            let g = buckets + u64::from(group) * 0xd0;
+            let bytes = (g as *const [u8; 16]).read_unaligned();
+            for (at, &byte) in bytes.iter().enumerate() {
+                let entry = g + 0x10 + at as u64 * 0xc;
+                if byte == control
+                    && (entry as *const u32).read_unaligned() == key
+                    && ((entry + 4) as *const u32).read_unaligned() == 0
+                {
+                    if ((entry + 0xa) as *const u16).read_unaligned() == 0 {
+                        return Some(0);
+                    }
+                    return Some(((entry + 8) as *const u8).read());
+                }
+            }
+            if bytes.iter().any(|&byte| (byte as i8) < 0) {
+                return None;
+            }
+            group += 1;
+        }
+        None
+    }
+}
+
+/// Whether the local player skydives or hangs under a parachute (the
+/// parachute task runs, or the free-fall state is set); false out of play.
+pub fn parachuting() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return false;
+    }
+    // SAFETY: the 1.0.2.1 image's local player and its components, each
+    // pointer checked before it is read through.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return false;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if let Some(tasks) = ped_comp(base, handle, PED_COMP_TASKS) {
+            let tree = ((tasks + TASK_TREE_OFF) as *const u64).read_unaligned();
+            if has_task(tree, TASK_PARACHUTE) {
+                return true;
+            }
+        }
+        ped_comp(base, handle, PED_COMP_STATES)
+            .and_then(|states| state_value(states + STATE_SET_OFF, STATE_FREE_FALL))
+            .is_some_and(|value| value != 0)
+    }
+}
+
+/// The vehicle's type (`[model info + 0x1dc]`): 0 car, 1 plane, 5
+/// helicopter, 6 blimp, 7 motorbike, 8 bicycle, 9-11 boats, 12-13 trains
+/// (the script commands that test a model's kind, `0x14213bc50` to
+/// `0x14213be90`: bicycle `== 8`, bike `7..=8`, boat `9..=11`).
+///
+/// # Safety
+/// `veh` may be any value.
+unsafe fn vehicle_type(veh: u64) -> Option<u32> {
+    let veh = veh & !0x0f;
+    if !ptr_ok(veh) {
+        return None;
+    }
+    // SAFETY: the vehicle's model info, pointer-checked.
+    unsafe {
+        let model_info = ((veh + 0x20) as *const u64).read_unaligned();
+        if !ptr_ok(model_info)
+            || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
+        {
+            return None;
+        }
+        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
+    }
+}
+
+const VEH_TYPE_BICYCLE: u32 = 8;
+
 /// # Safety
 /// `veh` may be any value.
 unsafe fn is_aircraft(veh: u64) -> bool {
@@ -715,6 +907,73 @@ pub fn is_unarmed() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zeroed, 8-byte aligned buffer of at least `bytes`.
+    fn arena(bytes: usize) -> Vec<u64> {
+        vec![0u64; bytes.div_ceil(8)]
+    }
+
+    fn put<T: Copy>(buf: &mut [u64], at: usize, value: T) {
+        // SAFETY: the test's own buffer, `at` inside it.
+        unsafe { (buf.as_mut_ptr().cast::<u8>().add(at) as *mut T).write_unaligned(value) };
+    }
+
+    #[test]
+    fn a_task_is_found_anywhere_in_the_tree() {
+        let mut child = arena(0x100);
+        put(&mut child, 0xd0, 0x7ff0_0044_i32); // type 0x44 in the low 11 bits
+        let mut root = arena(0x100);
+        put(&mut root, 0xd0, 0x12_i32);
+        put(&mut root, 0x68, 1_i32);
+        put(&mut root, 0x20, child.as_ptr() as u64);
+        let mut tree = arena(0x80);
+        put(&mut tree, 0x10, 1_u32);
+        put(&mut tree, 0x28, root.as_ptr() as u64);
+        // SAFETY: the test's buffers.
+        unsafe {
+            assert!(has_task(tree.as_ptr() as u64, 0x44));
+            assert!(!has_task(tree.as_ptr() as u64, 0x45));
+            assert!(!has_task(0, 0x44));
+        }
+        put(&mut tree, 0x10, 0xffff_ffff_u32);
+        // SAFETY: as above.
+        assert!(!unsafe { has_task(tree.as_ptr() as u64, 0x44) }, "no active slot");
+    }
+
+    #[test]
+    fn a_state_is_read_from_the_titles_map() {
+        const MUL: u64 = 0x9ddf_ea08_eb38_2d69;
+        let key = STATE_FREE_FALL;
+        let h = u64::from(key);
+        let a = ((h & 0xffff_ffff).wrapping_add(0x651e_95c4_d06f_bfb1) ^ (h >> 32)).wrapping_mul(MUL);
+        let b = ((a >> 47) ^ (h >> 32) ^ a).wrapping_mul(MUL);
+        let c = (((b >> 47) as u32) ^ (b as u32)).wrapping_mul(MUL as u32);
+        let groups = 4usize;
+        let mut buckets = arena(groups * 0xd0);
+        // Every control byte empty (0x80), then the key in its group's slot 3.
+        for at in 0..groups * 0xd0 {
+            if at % 0xd0 < 16 {
+                put(&mut buckets, at, 0x80_u8);
+            }
+        }
+        let g = ((c >> 7) as usize & (groups - 1)) * 0xd0;
+        put(&mut buckets, g + 3, (c & 0x7f) as u8);
+        let entry = g + 0x10 + 3 * 0xc;
+        put(&mut buckets, entry, key);
+        put(&mut buckets, entry + 8, 1_u8);
+        put(&mut buckets, entry + 0xa, 1_u16);
+        let mut set = arena(0x1870);
+        put(&mut set, 0x1850, groups as i32);
+        put(&mut set, 0x1860, buckets.as_ptr() as u64);
+        // SAFETY: the test's buffers.
+        unsafe {
+            assert_eq!(state_value(set.as_ptr() as u64, key), Some(1));
+            assert_eq!(state_value(set.as_ptr() as u64, key ^ 1), None);
+        }
+        put(&mut buckets, entry + 0xa, 0_u16);
+        // SAFETY: as above.
+        assert_eq!(unsafe { state_value(set.as_ptr() as u64, key) }, Some(0), "not set");
+    }
 
     fn write_u64(buf: &mut [u8], off: usize, val: u64) {
         buf[off..off + 8].copy_from_slice(&val.to_ne_bytes());
