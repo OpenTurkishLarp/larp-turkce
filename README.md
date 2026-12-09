@@ -1,3 +1,7 @@
+> **Bu çatal: GTA VI — larp Türkçe paketi.** Türkçe metin, büyük başlıklarda Türkçe harfler, klavye ve fare düzeltmeleri, kurulum ve başlatıcı. Ayrıntı ve kurulum: [turkce/README.md](turkce/README.md). Aşağısı LarpCity'nin kendi açıklamasıdır.
+>
+> *This fork is a Turkish package for LarpCity: see [turkce/README.md](turkce/README.md). Below is the upstream README.*
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
