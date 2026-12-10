@@ -766,8 +766,8 @@ mod fg_choice_tests {
         let exe = Path::new(r"C:\Larp\bin\larp.exe");
         let local = Path::new(r"C:\Users\a\AppData\Local");
         assert_eq!(
-            super::mod_dirs(Some(r"D:\m\swap; ;D:\m\kerosene;"), Some(exe), Some(local)),
-            [PathBuf::from(r"D:\m\swap"), PathBuf::from(r"D:\m\kerosene")]
+            super::mod_dirs(Some(r"D:\m\swap; ;D:\m\ikinci;"), Some(exe), Some(local)),
+            [PathBuf::from(r"D:\m\swap"), PathBuf::from(r"D:\m\ikinci")]
         );
         let usual = [
             PathBuf::from(r"C:\Larp\mods"),

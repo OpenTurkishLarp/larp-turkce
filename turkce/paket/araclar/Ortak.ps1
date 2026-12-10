@@ -13,10 +13,10 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 # boyu ve SHA-256 ozeti tutmazsa kullanilmaz.
 # larp'in kendi resmi paketi: NVIDIA DLSS, AMD FSR ve Microsoft D3D12 (Agility) calisma dosyalari bunun icinden alinir.
 $Script:LarpPaketi = @{
-    Ad   = 'larp-v1.3.1-rc.1-windows-FULL.zip'
-    Url  = 'https://github.com/larpcity/larp/releases/download/v1.3.1-rc.1/larp-v1.3.1-rc.1-windows-FULL.zip'
-    Sha  = '0DE3F815F2F0D19600293763ABF1A102852A527BDA9D9755606D534559A60819'
-    Boy  = 133006146
+    Ad   = 'larp-v1.3.1-rc.4-windows-FULL.zip'
+    Url  = 'https://github.com/larpcity/larp/releases/download/v1.3.1-rc.4/larp-v1.3.1-rc.4-windows-FULL.zip'
+    Sha  = '472225C05981AB0F7782ABB4A5A41BF082A5A736B6D083BEBC2F249C25059C6B'
+    Boy  = 133214404
 }
 # RTX 20/30 icin DLSS kare uretimi modu (github.com/sdli1995/dlssg_for_sm86): yazarin kendi surum paketi.
 $Script:ModPaketi = @{
@@ -142,6 +142,31 @@ function Get-EkranBoyu {
         if ($v.CurrentVerticalResolution -gt $h) { $h = [int]$v.CurrentVerticalResolution; $w = [int]$v.CurrentHorizontalResolution }
     }
     [pscustomobject]@{ Genislik = $w; Yukseklik = $h }
+}
+
+# Masaustu kisayolu "GTA VI Turkce": baslatici penceresi (araclar\Baslatici.ps1), logo simgesiyle, komut penceresi
+# acilmadan. Calisma klasoru paketin kendisi (guncelleme eski kurulumu buradan bulur).
+function Set-MasaustuKisayolu([string]$PaketKoku) {
+    $kisayol = Join-Path ([Environment]::GetFolderPath('Desktop')) 'GTA VI Turkce.lnk'
+    $sh = New-Object -ComObject WScript.Shell
+    $k = $sh.CreateShortcut($kisayol)
+    $k.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $k.Arguments = '-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $PaketKoku 'araclar\Baslatici.ps1') + '"'
+    $k.WorkingDirectory = $PaketKoku
+    $k.WindowStyle = 7
+    $simge = Join-Path $PaketKoku 'gorsel\logo.ico'
+    $k.IconLocation = if (Test-Path -LiteralPath $simge) { "$simge,0" } else { (Join-Path $PaketKoku 'bin\larp.exe') + ',0' }
+    $k.Save()
+    $kisayol
+}
+
+# Paketin kisayolundan kurulum klasoru (eski kisayol 2-OYNA-TURKCE.bat'i, yenisi powershell'i acar).
+function Get-KisayolKlasoru([string]$Lnk) {
+    if (-not (Test-Path -LiteralPath $Lnk)) { return $null }
+    $k = (New-Object -ComObject WScript.Shell).CreateShortcut($Lnk)
+    if ($k.TargetPath -match '\.bat$') { return (Split-Path -Parent $k.TargetPath) }
+    if ($k.WorkingDirectory) { return $k.WorkingDirectory }
+    $null
 }
 
 function Read-Evet([string]$Soru, [bool]$Varsayilan = $true, [switch]$Otomatik) {

@@ -6,7 +6,7 @@
 #   4) RTX 20/30 kartlarda DLSS kare uretimi modunu kurar (onayla indirir, SHA-256 ile denetler)
 #   5) Visual C++ calisma zamanini denetler (yoksa Microsoft'tan indirip kurmayi onerir)
 #   6) NVIDIA golgelendirici bellegini (nv-profile) karta gore ayarlar (yonetici izni ister)
-#   7) masaustune kisayol koyar
+#   7) masaustune baslatici penceresini acan kisayol koyar
 # Geri almak: 9-GERI-AL.bat (data.rpf'yi yedekten geri koyar, nv-profile ayarini kaldirir).
 param(
     [string]$OyunKlasoru,
@@ -241,18 +241,16 @@ Yaz ''
 Yaz '[7/7] Masaustu kisayolu' 'Cyan'
 $kisayol = Join-Path ([Environment]::GetFolderPath('Desktop')) 'GTA VI Turkce.lnk'
 if ($Atla -contains 'kisayol') { Yaz 'Atlandi (sinama).' 'Yellow' }
-elseif (Test-Path -LiteralPath $kisayol) { Yaz 'Var.' 'Green' }
+elseif (Test-Path -LiteralPath $kisayol) {
+    [void](Set-MasaustuKisayolu $Script:Kok)
+    Yaz 'Var; bu paketin baslatici penceresini acacak sekilde yenilendi.' 'Green'
+}
 elseif (Read-Evet 'Masaustune "GTA VI Turkce" kisayolu konsun mu?' $true -Otomatik:$OtomatikEvet) {
-    $sh = New-Object -ComObject WScript.Shell
-    $k = $sh.CreateShortcut($kisayol)
-    $k.TargetPath = Join-Path $Script:Kok '2-OYNA-TURKCE.bat'
-    $k.WorkingDirectory = $Script:Kok
-    $k.IconLocation = "$Script:LarpExe,0"
-    $k.Save()
+    [void](Set-MasaustuKisayolu $Script:Kok)
     Yaz 'Kondu.' 'Green'
 }
 
 Yaz ''
-if ($sorun -eq 0) { Yaz 'Kurulum tamam. Oynamak icin 2-OYNA-TURKCE.bat (ya da masaustu kisayolu).' 'Green' }
-else { Yaz "Kurulum bitti, $sorun uyari var (yukarida sari/kirmizi). Oynamak icin 2-OYNA-TURKCE.bat." 'Yellow' }
+if ($sorun -eq 0) { Yaz 'Kurulum tamam. Oynamak icin masaustundeki "GTA VI Turkce" (ya da 2-OYNA.bat): ayarlar penceresi acilir, OYNA.' 'Green' }
+else { Yaz "Kurulum bitti, $sorun uyari var (yukarida sari/kirmizi). Oynamak icin 2-OYNA.bat." 'Yellow' }
 Yaz 'Ilk acilista golgelendiriciler derlenir: ustteki sayac %100 olana kadar tuslar calismaz (birkac dakika).'
