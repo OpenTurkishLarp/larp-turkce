@@ -8,7 +8,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
-- While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
+- While captured, every sampled button/trigger press reaches the game, also through a hitch: a press and release between two of the game's reads arrives as one press, several as that many (down, up, down, ...), each mouse wheel notch is a press of its own, and a click whose down and up messages arrive together still counts. A press waits up to 1 s for the game to read it, at most 8 per button. This does not change key bindings or extend mouse movement.
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 
@@ -17,7 +17,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | Action | Default Key / Mouse Button | Xbox Equivalent |
 |---|---|---|
 | **Move / Steer** | `W` `A` `S` `D` | Left Stick |
-| **Camera Look / Aim** | **Mouse Movement** | Right Stick |
+| **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L` by default; rebindable in F10 → Controls)* | Right Stick |
 | **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
 | **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
 | **Sprint** | `Shift` | `L3` |
@@ -35,7 +35,8 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
-| **Larp Settings Menu** | **`F10`** | — |
+| **Larp Settings Menu** | **`F10`** | `View` + `Menu` (`Create` + `Options` on PlayStation), or `LB` + `RB` + `View` |
+| **First-person view** *(build 1.0.2.1)* | **`F7`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
@@ -48,10 +49,10 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 `F10` → Picture → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab; `F10` → Display → Menu in the new look) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
 
 ### Vehicle Controls
-- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
+- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean. In the Cinematic Camera and other non-gameplay vehicle cameras (body / mod shop menus) `Shift` / `Ctrl` keep their normal bindings, so Classic PC `Ctrl` is **B** (back / exit) there.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 
-- **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.
+- **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights. While the weapon / item wheel key (`Tab`) is held they keep their on-foot action, so `Tab` + `Q` switches the wheel's panel (RB) on a bike or in a car as it does on foot. For NOS in a boost-equipped vehicle, try the horn key (`G` by default in Classic PC). It sends left-stick click (`LS`) at the wheel; rebind `horn` in `controls.ini` to change it.
 
 - **Menu tab keys** (`menu_tab_left`, `menu_tab_right`; unbound by default, e.g. `Q` / `E` as classic PC menus have them): in the pause / front-end menus and on the map only, they press `LB` / `RB` (previous / next tab) instead of their on-foot action.
 
@@ -62,26 +63,31 @@ These need build 1.0.2.1 (checked at start) and change nothing when left off.
 ### Puzzle drag (swipe / drag / turn minigames)
 When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the mouse in the indicated direction. You can keep the mouse still to hold the angle, or trace a circle to turn the stick. Release the button to center it.
 
-Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
+Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. With both held, the mouse moves only the stick whose key was pressed last and the other stays where it was left, so two-stick puzzles such as hotwiring are set one stick at a time. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
 
 ### Puzzles without a key held (lock picks, fishing, puzzle and script triggers)
 The title's lock-pick puzzles read actions of their own (`LOCKPICK_LEFT_*` on the left stick, `LOCKPICK_RIGHT_*` on the right, `LOCKPICK_SINGLE_STICK_*`), fishing reads `MINIGAME_FISHING_LEFT/RIGHT_AXIS_*`, its part-way trigger puzzles `MINIGAME_PUZZLE_LT` / `RT`, and drills, failsafes and the gym `SCRIPT_LT` / `RT`. Every read of an action's value goes through one function of build 1.0.2.1; it is watched, and while a puzzle reads those actions (`play.log`: `puzzle: on`):
 - the mouse places the stick the puzzle reads, as `right_stick_drag` does (it stays where the mouse leaves it, recenters when the puzzle ends; the camera pauses); the move keys keep the left stick. A single-stick puzzle (key cloner, slim jim, the one-stick hot-wire, a safe's screwdriver) gets the mouse on the right stick only: in the Classic scheme it reads the right stick, and the left stick walks the player out of it. I/J/K/L push the right stick as well;
 - a puzzle reads its stick only off centre, so its own stick prompt (`INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL` and the like, `puzzle: its prompt is drawn`) puts the mouse on that stick for 3 s before any read, and a stick puzzle stays on for 1 s after its last read; a stick the mouse holds off centre that is not read ends it (`puzzle: over`);
-- a held mouse button (or the trigger's key) presses its trigger down over `puzzle_trigger_ms` (default 900) and, let go, it comes back as slowly, so a trigger can be held part-way (a drill's "lightly hold", the gym's "gradually release"). `SCRIPT_LT` / `RT` do this only while no weapon is out, so aiming and shooting stay at once.
+- a held mouse button (or the trigger's key) presses a puzzle's trigger at once to `puzzle_trigger_start` (default 0.5, so the press counts with no wait), then on down to all the way over `puzzle_trigger_ms` (default 900); let go, it comes back as slowly, so a trigger can be held part-way. `SCRIPT_LT` / `RT` do this only in a pressure activity (its help text shown: the gym's "... gradually release ...", the safe drill's "Lightly hold ...") and while no weapon is out; everywhere else (meditation, a failsafe, lifting, aiming, shooting) a mouse button presses them at once.
+- a script that steers something of its own with the right stick (the pressure washer's hose, meditation, arcade and console games, pool: it reads `INPUT_LOOK_LR/UD` itself, which the direct mouse camera leaves at rest) gets the mouse as the right stick, as with Alt held, for as long as it reads them, and the camera back when it stops (build 1.0.2.1: the script commands' control reads `0x140a33560`, `0x144beb8a0`, `0x144beb800` are watched). Such an activity's help text (meditation's "Use LOOK to center your attention", the washer, a ball throw, a heist's hook, the teller) also gives the mouse to the right stick for a few seconds.
 For fishing, the game's own reeling option **Hold** (Settings) reels with a button instead of turning the stick.
 The actions a puzzle reads are logged when they change (`puzzle: inputs read`). `puzzle_assist = 0` in `controls.ini` or `LARP_PUZZLE=0` turns this off. Method and addresses as in truekeys (github.com/FiveNine/truekeys, MIT).
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
-2. Edit any key or sensitivity value and restart the game.
+2. Edit any key or sensitivity value and restart the game. The four `right_stick_*` bindings can also be changed live in **F10 → Controls**. They act only while the mouse is idle, and only in mouse & keyboard mode (with `LARP_CONTROLS=pad` the keyboard stand-in pad keeps `I` `J` `K` `L`).
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
+With `LARP_PROMPTS=auto` (the default) and `LARP_CONTROLS=auto`, prompts follow the last device you used: key caps after a key, a mouse click or a deliberate mouse movement; PlayStation symbols after a DualSense/DS4; Xbox prompts after another pad. Prompts already on screen (doors, vehicle and quick-time prompts) switch as soon as you change device. With `LARP_CONTROLS=mnk` or `pad`, `auto` is chosen once at start (key caps for `mnk` or when no controller is connected). To force key caps always, set in `Larp\bin\launch.ps1`:
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
+
+Original exported icon classes follow the live style too, including hint UI that caches a class instead of looking it up again. Consumers that do not execute the UI scripts retain stock Xbox artwork rather than a keyboard-styled snapshot.
+
+With mouse and keyboard on, key caps name the keys that act where the prompt is shown: Enter, Backspace and the tab keys in a menu and on the phone, the driving, flying, cycling and parachute keys in those seats. Each pad button whose keys differ there gets a key cap of its own (as many as the bindings need), which shows the button's PlayStation or Xbox picture while a pad is the device used last.
 
 ---
 
@@ -92,8 +98,9 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and launch `series-s.cmd` or `series-x.cmd`.
 3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `LARP_PROMPTS=auto` detects a PlayStation controller.
-4. **Full PS5 DualSense Features** activate **automatically** whenever a PlayStation pad is connected — including pads woken from sleep or plugged in **after** `larp` starts (build `1.0.2.1`; Xbox controllers keep stock Xbox rumble and trigger behavior while no PlayStation pad is connected, and `LARP_PROMPTS=auto` is still chosen once at start):
+4. **Full PS5 DualSense Features** activate **automatically** whenever a PlayStation pad is connected — including pads woken from sleep or plugged in **after** `larp` starts (build `1.0.2.1`; Xbox controllers keep stock Xbox rumble and trigger behavior while no PlayStation pad is connected, and with `LARP_CONTROLS=auto`, `LARP_PROMPTS=auto` switches to PlayStation prompts once the pad is used):
    - **Adaptive Triggers** (`LARP_DS_TRIGGERS=1`, default auto): byte-accurate PS5 trigger effects (`Weapon`, `Feedback`, `MultiFeedback`, `Slope`, `Vibration`, `MultiVibration`) on L2 & R2 over USB and Bluetooth. Active triggers are automatically released (`0x05`) and rumble motors stopped when the game exits so triggers do not stay stiff.
+   - **Full press at 95%**: 95% of a DualSense trigger's travel reads as fully pressed, with or without adaptive triggers. The Xbox build expects a full pull in places, and DualSense triggers often stop a few percent short of their end (wear, unit variation, or an adaptive-trigger effect's resistance).
    - **R2 Vehicle Throttle Notch** & **PS5 Rumble Curve**: authentic PS5 70% R2 car throttle bump and PS5 dual-motor rumble split.
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `LARP_DS_LIGHTBAR`.
    - **USB Audio Haptics (`PadHaptics`)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
@@ -122,7 +129,7 @@ Without extra files, `larp.exe` reads pads through **XInput**, which only sees X
 4. As with the DualSense, close Steam (Steam Input) and remappers such as DS4Windows / BetterJoy, so the pad isn't seen twice.
 
 Notes:
-- **Button prompts are chosen once at start.** If the pad is connected after the game has picked its prompts, `LARP_PROMPTS=auto` can show keyboard key caps. Force the style you want in `launch.ps1`: `$env:LARP_PROMPTS = 'xbox'`. Also make sure `LARP_CONTROLS` is not `mnk`.
+- **Button prompts follow the last device used** with `LARP_CONTROLS=auto`. A pad read through SDL cannot say it is a PlayStation pad, so it gets Xbox prompts unless a PlayStation pad was seen over HID at start; force the style you want in `launch.ps1`: `$env:LARP_PROMPTS = 'playstation'`. With `LARP_CONTROLS=mnk` or `pad`, prompts are chosen once at start.
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
 

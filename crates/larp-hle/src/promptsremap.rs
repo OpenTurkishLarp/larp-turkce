@@ -6,8 +6,11 @@
 //! icon movie, one icon per pad button: a prompt for A reads `Shift` in a
 //! menu too, where Enter presses A. The mouse & keyboard layer reads keys
 //! by where the player is (`gameinput::mouse`: a menu, the driver's seat,
-//! the pilot's seat), so the prompts follow the same: the icons drawn with
-//! another context's keys (`larp_game::prompts::Plan`) are shown instead.
+//! the pilot's seat), so the prompts follow the same: the icon drawn with
+//! that context's keys (`larp_game::prompts::ContextIcon`, an icon number of
+//! its own past the title's) is shown instead. With `LARP_PROMPTS=auto` and
+//! `LARP_CONTROLS=auto` it shows the button's PlayStation or Xbox picture
+//! while the pad is the device used last.
 //!
 //! The title builds a prompt's icons in two steps, one caller each:
 //! `0x141be3da0` (`param_2` points at the input's name, as the title's texts
@@ -22,7 +25,11 @@
 //! Context: the phone's inputs (`CELLPHONE_`) the phone's keys; menu inputs
 //! (`FRONTEND_`, `GAME_MENU_`, `MAP_MENU_`, `SHOP_`) the menus' while a menu
 //! is up, else the phone's (Enter / Backspace / arrows); any other input
-//! the keys of where the player is now (`gameinput::mouse::prompt_context`).
+//! the keys of where the player is now. Which keys those are is not kept
+//! by hand: `gameinput::mouse` presses every key through the very code that
+//! reads the keys, as they are read now (the seat, a menu, the cinematic
+//! camera, the item wheel's key held, ...), and names the context whose keys
+//! press each button there (`gameinput::mouse::prompt_context`).
 
 use std::cell::{Cell, UnsafeCell};
 use std::sync::Mutex;
@@ -31,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use larp_game::prompts::{self, Context};
 use larp_loader::callhook::{self, Regs};
 
-use crate::modules::gameinput::mouse;
+use crate::modules::gameinput::mouse::{self, Mode, Prefer, Reading};
 
 const PREFERRED: usize = 0x1_4000_0000;
 /// Resolves an input's name to the icons of its prompt.
@@ -57,58 +64,58 @@ const TEXT_LOOKUP_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56,
 
 /// The labels only one page of the settings' control preview shows (the
 /// title's layout data: `SETTINGS_CONTROLS_<action>`, joaat), and the
-/// context of that page's keys: the preview's icons are asked for by icon
+/// seat whose keys that page shows: the preview's icons are asked for by icon
 /// number (`~INPUT_35~`), with nothing of the page they are on.
-const PREVIEW_LABELS: [(u32, Context); 45] = [
+const PREVIEW_LABELS: [(u32, Mode); 45] = [
     // On foot, aiming, melee, swimming: play's keys.
-    (0x9b1d_0643, Context::Play), // DUCK
-    (0xdca4_4d5e, Context::Play), // ENTER_INTERACT
-    (0x00e1_187d, Context::Play), // REST
-    (0xf2d6_3575, Context::Play), // ACCURATE_AIM
-    (0x98f1_19ea, Context::Play), // DUCK_AIM
-    (0xc0d4_b98c, Context::Play), // QUICK_SWAP
-    (0xbdb7_5297, Context::Play), // QUICK_THROW
-    (0x7d3a_c448, Context::Play), // SCOPE_ZOOM_IN
-    (0xe71e_276c, Context::Play), // SCOPE_ZOOM_OUT
-    (0x5beb_fdf9, Context::Play), // SWITCH_SHOULDER
-    (0x71d2_3a88, Context::Play), // MELEE_ATTACK
-    (0xeebf_fdac, Context::Play), // MELEE_DODGE
-    (0x7838_2728, Context::Play), // MELEE_GRAPPLE
-    (0x89f5_5aeb, Context::Play), // MELEE_LOCK_ON
-    (0xf0bd_4512, Context::Play), // SWIM_DIVE
-    (0xb36e_f677, Context::Play), // SWIM_SPEED
-    (0xe807_cb9b, Context::Play), // SWIM_STRAFE
-    (0x02ca_ca68, Context::Play), // SWIM_SURFACE
-    (0x73a0_f646, Context::Parachute), // PARACHUTE_DETACH
-    (0x7ae1_be30, Context::Parachute), // PARACHUTE_LEFT
-    (0x3e9a_1e2d, Context::Parachute), // PARACHUTE_OPEN
-    (0x03ef_0fb4, Context::Parachute), // PARACHUTE_RIGHT
-    (0xe52c_1832, Context::Parachute), // PARACHUTE_TURN
+    (0x9b1d_0643, Mode::Foot), // DUCK
+    (0xdca4_4d5e, Mode::Foot), // ENTER_INTERACT
+    (0x00e1_187d, Mode::Foot), // REST
+    (0xf2d6_3575, Mode::Foot), // ACCURATE_AIM
+    (0x98f1_19ea, Mode::Foot), // DUCK_AIM
+    (0xc0d4_b98c, Mode::Foot), // QUICK_SWAP
+    (0xbdb7_5297, Mode::Foot), // QUICK_THROW
+    (0x7d3a_c448, Mode::Foot), // SCOPE_ZOOM_IN
+    (0xe71e_276c, Mode::Foot), // SCOPE_ZOOM_OUT
+    (0x5beb_fdf9, Mode::Foot), // SWITCH_SHOULDER
+    (0x71d2_3a88, Mode::Foot), // MELEE_ATTACK
+    (0xeebf_fdac, Mode::Foot), // MELEE_DODGE
+    (0x7838_2728, Mode::Foot), // MELEE_GRAPPLE
+    (0x89f5_5aeb, Mode::Foot), // MELEE_LOCK_ON
+    (0xf0bd_4512, Mode::Foot), // SWIM_DIVE
+    (0xb36e_f677, Mode::Foot), // SWIM_SPEED
+    (0xe807_cb9b, Mode::Foot), // SWIM_STRAFE
+    (0x02ca_ca68, Mode::Foot), // SWIM_SURFACE
+    (0x73a0_f646, Mode::Parachute), // PARACHUTE_DETACH
+    (0x7ae1_be30, Mode::Parachute), // PARACHUTE_LEFT
+    (0x3e9a_1e2d, Mode::Parachute), // PARACHUTE_OPEN
+    (0x03ef_0fb4, Mode::Parachute), // PARACHUTE_RIGHT
+    (0xe52c_1832, Mode::Parachute), // PARACHUTE_TURN
     // Cars, boats, motorbikes.
-    (0x3f2a_bfa4, Context::Vehicle), // VEHICLE_ACCELERATE
-    (0xc73c_3352, Context::Vehicle), // VEHICLE_BRAKE
-    (0x7b68_3684, Context::Vehicle), // VEHICLE_DUCK
-    (0x890c_db85, Context::Vehicle), // VEHICLE_HANDBRAKE
-    (0x8dff_7c9e, Context::Vehicle), // VEHICLE_HEADLIGHTS
-    (0x6ef0_68b2, Context::Vehicle), // VEHICLE_HORN
-    (0x4cf1_4125, Context::Vehicle), // VEHICLE_INDICATE_LEFT
-    (0xb874_a0bf, Context::Vehicle), // VEHICLE_INDICATE_RIGHT
-    (0x5ec3_b095, Context::Vehicle), // VEHICLE_TURN
+    (0x3f2a_bfa4, Mode::Driver), // VEHICLE_ACCELERATE
+    (0xc73c_3352, Mode::Driver), // VEHICLE_BRAKE
+    (0x7b68_3684, Mode::Driver), // VEHICLE_DUCK
+    (0x890c_db85, Mode::Driver), // VEHICLE_HANDBRAKE
+    (0x8dff_7c9e, Mode::Driver), // VEHICLE_HEADLIGHTS
+    (0x6ef0_68b2, Mode::Driver), // VEHICLE_HORN
+    (0x4cf1_4125, Mode::Driver), // VEHICLE_INDICATE_LEFT
+    (0xb874_a0bf, Mode::Driver), // VEHICLE_INDICATE_RIGHT
+    (0x5ec3_b095, Mode::Driver), // VEHICLE_TURN
     // Bicycles.
-    (0x3b24_ea6c, Context::Bicycle), // CYCLE_BRAKE_BELL
-    (0xdd98_de80, Context::Bicycle), // CYCLE_BRAKE_FRONT
-    (0x20e7_110d, Context::Bicycle), // CYCLE_BRAKE_REAR
-    (0x2d3e_e7db, Context::Bicycle), // CYCLE_BUNNYHOP
-    (0xf07f_d0d7, Context::Bicycle), // CYCLE_DISMOUNT
-    (0x9515_0fad, Context::Bicycle), // CYCLE_PEDAL_SPRINT
-    (0x6bc3_d628, Context::Bicycle), // CYCLE_TURN
+    (0x3b24_ea6c, Mode::Cyclist), // CYCLE_BRAKE_BELL
+    (0xdd98_de80, Mode::Cyclist), // CYCLE_BRAKE_FRONT
+    (0x20e7_110d, Mode::Cyclist), // CYCLE_BRAKE_REAR
+    (0x2d3e_e7db, Mode::Cyclist), // CYCLE_BUNNYHOP
+    (0xf07f_d0d7, Mode::Cyclist), // CYCLE_DISMOUNT
+    (0x9515_0fad, Mode::Cyclist), // CYCLE_PEDAL_SPRINT
+    (0x6bc3_d628, Mode::Cyclist), // CYCLE_TURN
     // Aircraft.
-    (0xb599_9298, Context::Flight), // AIRCRAFT_PITCH_ROLL
-    (0x12ff_9821, Context::Flight), // AIRCRAFT_THROTTLE_DOWN
-    (0xa853_3145, Context::Flight), // AIRCRAFT_THROTTLE_UP
-    (0x651d_cf3e, Context::Flight), // AIRCRAFT_UNDERCARRIAGE
-    (0x9d82_f526, Context::Flight), // AIRCRAFT_YAW_LEFT
-    (0x762e_2279, Context::Flight), // AIRCRAFT_YAW_RIGHT
+    (0xb599_9298, Mode::Pilot), // AIRCRAFT_PITCH_ROLL
+    (0x12ff_9821, Mode::Pilot), // AIRCRAFT_THROTTLE_DOWN
+    (0xa853_3145, Mode::Pilot), // AIRCRAFT_THROTTLE_UP
+    (0x651d_cf3e, Mode::Pilot), // AIRCRAFT_UNDERCARRIAGE
+    (0x9d82_f526, Mode::Pilot), // AIRCRAFT_YAW_LEFT
+    (0x762e_2279, Mode::Pilot), // AIRCRAFT_YAW_RIGHT
 ];
 
 /// The per-frame update of a prompt's icon element: with bit 9 of its flags
@@ -291,12 +298,20 @@ pub fn shop_screen(shop_shown: bool, paused: bool) -> Option<bool> {
     Some(screen)
 }
 
-/// The context the icons of input `name` are shown in now.
+/// The context the icons of input `name` are shown in now: the keys that
+/// press each button as the keys are read now (`mouse::reading_now`).
 fn context_of(name: &[u8]) -> Context {
-    let now = mouse::prompt_context();
-    if now == Context::Menu && is_icon_number(name) {
-        // The control preview: the keys of the page it shows.
-        Context::from_u8(PREVIEW.load(std::sync::atomic::Ordering::Relaxed))
+    let (reading, prefer) = reading_of(name);
+    mouse::prompt_context(reading, prefer)
+}
+
+/// How the keys of input `name`'s prompt are read now, and which it names first.
+fn reading_of(name: &[u8]) -> (Reading, Prefer) {
+    let now = mouse::reading_now();
+    if now.mode == Mode::Menu && is_icon_number(name) {
+        // The control preview: the keys of the seat its page shows.
+        let mode = Mode::from_u8(PREVIEW.load(std::sync::atomic::Ordering::Relaxed));
+        (Reading::seated(mode), Prefer::Seat)
     } else {
         let kind = name_hash(name).and_then(input_number).map_or(Kind::Other, kind_of_input);
         classify(kind, now)
@@ -343,16 +358,18 @@ unsafe extern "C" fn icon_updated(regs: *mut Regs) {
     }
 }
 
-/// The context of the preview page whose label was looked up last.
-static PREVIEW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Context::Play as u8);
+/// The seat of the preview page whose label was looked up last.
+static PREVIEW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Mode::Foot as u8);
 
 unsafe extern "C" fn text_looked_up(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let hash = unsafe { (*regs).r8 } as u32;
-    if let Some(&(_, context)) = PREVIEW_LABELS.iter().find(|&&(label, _)| label == hash) {
-        let before = PREVIEW.swap(context as u8, std::sync::atomic::Ordering::Relaxed);
+    // Activities' help texts for the puzzle help (trigger pressure, right stick).
+    crate::puzzle::text_looked_up(hash);
+    if let Some(&(_, mode)) = PREVIEW_LABELS.iter().find(|&&(label, _)| label == hash) {
+        let before = PREVIEW.swap(mode as u8, std::sync::atomic::Ordering::Relaxed);
         if trace() {
-            tracing::info!(label = format_args!("{hash:#010x}"), ?context, changed = before != context as u8, "prompts trace: preview label");
+            tracing::info!(label = format_args!("{hash:#010x}"), ?mode, changed = before != mode as u8, "prompts trace: preview label");
         }
     }
 }
@@ -366,7 +383,7 @@ pub(crate) fn is_icon_number(name: &[u8]) -> bool {
 
 /// `LARP_PROMPTS_TRACE=1`: every icon request and preview page change is
 /// logged (for checking the hooks against the title; off in play).
-fn trace() -> bool {
+pub(crate) fn trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_PROMPTS_TRACE").is_ok_and(|v| v.trim() == "1"))
 }
@@ -375,7 +392,7 @@ thread_local! {
     /// The input the title resolves on this thread now (for the trace).
     static ASKED_NAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// The context of the input the title resolves on this thread now.
-    static ASKED: Cell<Context> = const { Cell::new(Context::Play) };
+    static ASKED: Cell<Context> = const { Cell::new(Context::PLAY) };
     /// The copy of the icon list handed to the maker on this thread.
     static COPY: UnsafeCell<[u8; LIST_BYTES]> = const { UnsafeCell::new([0; LIST_BYTES]) };
 }
@@ -493,16 +510,17 @@ pub(crate) fn name_hash(name: &[u8]) -> Option<u32> {
 /// menus' keys even before the menu counts as up: the title builds a menu's
 /// prompts as it opens it (the start screen's two seconds before
 /// `boot_flow` shows), and in the menu those keys act.
-pub(crate) fn classify(kind: Kind, now: Context) -> Context {
+pub(crate) fn classify(kind: Kind, now: Reading) -> (Reading, Prefer) {
     match kind {
-        Kind::Phone => Context::Phone,
-        Kind::Menu => Context::Menu,
+        // The phone's and the menus' inputs: Enter, Backspace and the arrows
+        // when they press the button as the keys are read now.
+        Kind::Phone | Kind::Menu => (now, Prefer::Menu),
         // A puzzle's sticks and triggers: WASD, the mouse and its buttons, even
         // when it starts at the wheel (the first icons of 8 December read D / Num4).
-        Kind::Puzzle => Context::Play,
-        // Any other input in a menu: the keys still press what they press on foot.
-        Kind::Other if now == Context::Menu => Context::Play,
-        Kind::Other => now,
+        Kind::Puzzle => (Reading { mode: Mode::Foot, cinematic: false, lb_vk: 0, ..now }, Prefer::Foot),
+        // Any other input in a menu: the on-foot keys where they press it there too.
+        Kind::Other if now.mode == Mode::Menu => (now, Prefer::Foot),
+        Kind::Other => (now, Prefer::Seat),
     }
 }
 
@@ -548,7 +566,7 @@ unsafe extern "C" fn resolve_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let regs = unsafe { &mut *regs };
     let mut buffer = [0u8; LONGEST_NAME];
-    let mut context = Context::Play;
+    let mut context = Context::PLAY;
     if ptr_ok(regs.rdx) {
         // SAFETY: `param_2` points at the name's pointer (`*param_2` is the
         // title's `char *` for the resolver).
@@ -603,7 +621,9 @@ unsafe extern "C" fn icons_called(regs: *mut Regs) {
     }
     if trace() {
         let name = ASKED_NAME.with(|n| n.borrow().clone());
-        tracing::info!(input = %name, ?context, icons = ?&seen[..count], "prompts trace: icons");
+        let (reading, prefer) = reading_of(name.as_bytes());
+        let keys: Vec<String> = seen[..count].iter().map(|&(_, shown)| prompts::shown_keys(shown)).collect();
+        tracing::info!(input = %name, ?context, ?reading, ?prefer, icons = ?&seen[..count], ?keys, "prompts trace: icons");
     }
     if changed {
         regs.rdx = copy as u64;
@@ -649,7 +669,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Context, Kind, classify, joaat, kind_of_input, name_hash};
+    use super::{Kind, Mode, Prefer, Reading, classify, joaat, kind_of_input, name_hash};
 
     #[test]
     fn a_prompt_names_its_input_by_hash_or_by_name() {
@@ -758,8 +778,10 @@ mod tests {
     fn puzzle_inputs_take_the_keys_on_foot_wherever_the_player_is() {
         for number in [351, 354, 356, 735, 736, 840, 841] {
             assert_eq!(kind_of_input(number), Kind::Puzzle, "{number}");
-            for now in [Context::Vehicle, Context::Flight, Context::Menu, Context::Play] {
-                assert_eq!(classify(Kind::Puzzle, now), Context::Play);
+            for mode in [Mode::Driver, Mode::Pilot, Mode::Menu, Mode::Foot] {
+                let now = Reading { mode, cinematic: mode == Mode::Driver, lb_vk: 0x09, ..Reading::default() };
+                let (r, prefer) = classify(Kind::Puzzle, now);
+                assert_eq!((r.mode, r.cinematic, r.lb_vk, prefer), (Mode::Foot, false, 0, Prefer::Foot));
             }
         }
         assert_eq!(kind_of_input(350), Kind::Other);
@@ -767,17 +789,22 @@ mod tests {
     }
 
     #[test]
-    fn menu_inputs_take_the_menus_keys_and_phone_inputs_the_phones() {
-        assert_eq!(classify(Kind::Menu, Context::Menu), Context::Menu);
-        assert_eq!(classify(Kind::Menu, Context::Play), Context::Menu);
-        assert_eq!(classify(Kind::Phone, Context::Vehicle), Context::Phone);
+    fn menu_and_phone_inputs_name_the_menu_keys_as_the_keys_are_read_now() {
+        for mode in [Mode::Menu, Mode::Foot, Mode::Driver] {
+            let now = Reading { mode, ..Reading::default() };
+            assert_eq!(classify(Kind::Menu, now), (now, Prefer::Menu));
+            assert_eq!(classify(Kind::Phone, now), (now, Prefer::Menu));
+        }
     }
 
     #[test]
-    fn other_inputs_take_the_keys_of_where_the_player_is() {
-        assert_eq!(classify(Kind::Other, Context::Play), Context::Play);
-        assert_eq!(classify(Kind::Other, Context::Vehicle), Context::Vehicle);
-        assert_eq!(classify(Kind::Other, Context::Flight), Context::Flight);
-        assert_eq!(classify(Kind::Other, Context::Menu), Context::Play);
+    fn other_inputs_take_the_keys_as_they_are_read_now() {
+        // At the wheel with the item wheel's key (Tab) held: that reading, not the wheel's.
+        let wheel_tab = Reading { mode: Mode::Driver, lb_vk: 0x09, ..Reading::default() };
+        assert_eq!(classify(Kind::Other, wheel_tab), (wheel_tab, Prefer::Seat));
+        let flight = Reading { mode: Mode::Pilot, ..Reading::default() };
+        assert_eq!(classify(Kind::Other, flight), (flight, Prefer::Seat));
+        let menu = Reading { mode: Mode::Menu, ..Reading::default() };
+        assert_eq!(classify(Kind::Other, menu), (menu, Prefer::Foot));
     }
 }

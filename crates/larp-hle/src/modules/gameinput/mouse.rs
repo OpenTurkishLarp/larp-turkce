@@ -62,10 +62,32 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
+/// The fewest counts one raw mouse packet moves for the mouse to count as
+/// used (`super::last_input`): a nudged desk does not switch the prompts.
+#[cfg(any(windows, test))]
+const DELIBERATE_MOTION_COUNTS: i32 = 4;
+
+/// Whether one raw packet of `dx`, `dy` counts as the player using the mouse.
+#[cfg(any(windows, test))]
+fn deliberate_motion(dx: i32, dy: i32) -> bool {
+    dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
+}
+
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+/// The poll after a wheel notch's press shows none ([`wheel_press`]).
+static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
+/// The mouse buttons from the window's messages. The bits under
+/// [`PRESSED_SHIFT`] are the buttons held now; the same bits above it are the
+/// buttons that went down since the last poll, so a click whose up message
+/// came before the poll (the window's messages handled in a burst after a
+/// stall) still shows down to it once. One word, so a down message and a
+/// poll can't interleave ([`mouse_down`], [`polled_mouse_buttons`]).
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+const PRESSED_SHIFT: u32 = 16;
+/// The held half of [`MOUSE_BUTTONS`].
+const HELD: u32 = (1 << PRESSED_SHIFT) - 1;
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -183,14 +205,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "move_up",
         aliases: &["moveup"],
         label: "Move forward / Gas",
-        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise LMB.",
+        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section); otherwise LMB.",
         default_text: "W",
     },
     ControlMeta {
         key: "move_down",
         aliases: &["movedown"],
         label: "Move backward / Brake",
-        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise RMB.",
+        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section); otherwise RMB.",
         default_text: "S",
     },
     ControlMeta {
@@ -224,8 +246,8 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "reload",
         aliases: &["b"],
-        label: "Crouch / Back (B)",
-        about: "Default game layout: crouch on foot and go back in menus.",
+        label: "Reload / Crouch / Back (B)",
+        about: "Default game layout: reload, crouch on foot, and go back in menus (Classic PC binds this to Ctrl; R is puzzle drag).",
         default_text: "R",
     },
     ControlMeta {
@@ -348,6 +370,34 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Alt",
     },
     ControlMeta {
+        key: "right_stick_up",
+        aliases: &["rightstickup"],
+        label: "Right Stick Up",
+        about: "Right stick up while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "I",
+    },
+    ControlMeta {
+        key: "right_stick_down",
+        aliases: &["rightstickdown"],
+        label: "Right Stick Down",
+        about: "Right stick down while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "K",
+    },
+    ControlMeta {
+        key: "right_stick_left",
+        aliases: &["rightstickleft"],
+        label: "Right Stick Left",
+        about: "Right stick left while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "J",
+    },
+    ControlMeta {
+        key: "right_stick_right",
+        aliases: &["rightstickright"],
+        label: "Right Stick Right",
+        about: "Right stick right while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "L",
+    },
+    ControlMeta {
         key: "walk",
         aliases: &[],
         label: "Walk (hold)",
@@ -365,7 +415,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "radio_wheel",
         aliases: &[],
         label: "Radio / vehicle menu (in vehicle)",
-        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle, except while the weapon wheel key is held (Tab + Q switches its panel). Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -545,6 +595,11 @@ struct Bindings {
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
+    /// Keyboard fallback for the right stick (default I/K/J/L).
+    right_stick_up: Vec<u8>,
+    right_stick_down: Vec<u8>,
+    right_stick_left: Vec<u8>,
+    right_stick_right: Vec<u8>,
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
@@ -575,10 +630,12 @@ struct Bindings {
     /// in a menu, and does nothing else (the D-pad's sides toggle the radio and
     /// detonate on foot, indicate at the wheel). Default: D-pad Left / Right always.
     gtav_wheel: bool,
-    /// `flight_yaw_steers = 1`: the yaw keys also push the stick's sideways
-    /// axis. The title steers an aircraft on the ground with that axis (the
-    /// keyboard's A / D steered nothing there, 7 December), and in the air
-    /// yaw and roll together make the turn GTA V's A / D make.
+    /// `flight_yaw_steers = 1`: on the ground (a wheel touching:
+    /// `vehicle::aircraft_on_ground`) the yaw keys also push the stick's
+    /// sideways axis, with which the title steers an aircraft there (the
+    /// keyboard's A / D steered nothing there, 7 December). In the air they are
+    /// the rudder alone, as GTA V's A / D; the roll keys roll (10 December: in
+    /// the air A / D rolled like Num4 / Num6 while they pushed the stick too).
     flight_yaw_steers: bool,
     /// On a bicycle (keyboard driving): front brake (RT), as Q is in GTA V. None by default.
     bicycle_front_brake_vks: Vec<u8>,
@@ -907,11 +964,9 @@ fn place_key(path: &std::path::Path) -> String {
 }
 
 fn default_controls_save_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    // Spaces and cmd's quotes trimmed, as for the folder variables.
+    if let Some(explicit) = larp_core::config::env_path("LARP_CONTROLS_INI") {
+        return explicit;
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin) = exe.parent() {
@@ -953,29 +1008,6 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     out
 }
 
-fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Vec<u8> {
-    for &name in names {
-        if let Some(raw) = custom.get(name) {
-            let trimmed = raw.trim();
-            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
-                return Vec::new();
-            }
-            let mut parsed = Vec::new();
-            for part in trimmed.split(',') {
-                if let Some(vk) = parse_vk(part.trim())
-                    && !parsed.contains(&vk)
-                {
-                    parsed.push(vk);
-                }
-            }
-            if !parsed.is_empty() {
-                return parsed;
-            }
-        }
-    }
-    vec![default]
-}
-
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let key_for = |names: &[&str], default: u8| -> Vec<u8> {
         for &name in names {
@@ -986,10 +1018,13 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
                 {
                     return Vec::new();
                 }
-                let parsed: Vec<u8> = trimmed
-                    .split(',')
-                    .filter_map(|part| parse_vk(part.trim()))
-                    .collect();
+                // A key named twice counts once.
+                let mut parsed = Vec::new();
+                for vk in trimmed.split(',').filter_map(|part| parse_vk(part.trim())) {
+                    if !parsed.contains(&vk) {
+                        parsed.push(vk);
+                    }
+                }
                 if !parsed.is_empty() {
                     return parsed;
                 }
@@ -1070,12 +1105,16 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         focus_vks: key_for(&["focus"], 0x14),
         left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
         right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: key_list(custom, &["moveup", "move_up"], b'W'),
-        move_down: key_list(custom, &["movedown", "move_down"], b'S'),
-        move_left: key_list(custom, &["moveleft", "move_left"], b'A'),
-        move_right: key_list(custom, &["moveright", "move_right"], b'D'),
+        move_up: key_for(&["moveup", "move_up"], b'W'),
+        move_down: key_for(&["movedown", "move_down"], b'S'),
+        move_left: key_for(&["moveleft", "move_left"], b'A'),
+        move_right: key_for(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        right_stick_up: key_for(&["rightstickup", "right_stick_up"], b'I'),
+        right_stick_down: key_for(&["rightstickdown", "right_stick_down"], b'K'),
+        right_stick_left: key_for(&["rightstickleft", "right_stick_left"], b'J'),
+        right_stick_right: key_for(&["rightstickright", "right_stick_right"], b'L'),
         walk_vks: walk_keys(custom),
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
@@ -1163,6 +1202,7 @@ fn sync_atomics(s: &LiveStore) {
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
+    crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
@@ -1183,22 +1223,15 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
             .is_ok_and(|v| v.trim() == "1");
-        let mut auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
-            .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
-            .ok()
-            .and_then(|v| AutoCenterMode::parse(&v))
-            .unwrap_or(AutoCenterMode::On);
+        let mut auto_center = default_vehicle_auto_center();
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut raw_text = String::new();
         let mut loaded_path: Option<PathBuf> = None;
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
-            }
+        if let Some(explicit) = larp_core::config::env_path("LARP_CONTROLS_INI") {
+            candidates.push(explicit);
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(root) = exe.parent().and_then(|p| p.parent()) {
@@ -1311,6 +1344,11 @@ fn store() -> &'static Mutex<LiveStore> {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(crate::puzzle::DEFAULT_TRIGGER_MS);
         crate::puzzle::set_trigger_ms(puzzle_trigger_ms);
+        let puzzle_trigger_start = custom
+            .get("puzzle_trigger_start")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(crate::puzzle::DEFAULT_TRIGGER_START);
+        crate::puzzle::set_trigger_start(puzzle_trigger_start);
         PUZZLE_ASSIST.store(puzzle_assist, Ordering::Relaxed);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
@@ -1487,8 +1525,7 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     })
 }
 
-/// Saves whether W/S should drive the vehicle throttle and brake. The hook
-/// reads this preference at title startup, so the setting takes effect after a restart.
+/// Saves whether W/S should drive the vehicle throttle and brake. It takes effect at once.
 pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         s.keyboard_driving = on;
@@ -2008,6 +2045,14 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
     })
 }
 
+fn default_vehicle_auto_center() -> AutoCenterMode {
+    std::env::var("LARP_VEHICLE_AUTO_CENTER")
+        .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
+        .ok()
+        .and_then(|v| AutoCenterMode::parse(&v))
+        .unwrap_or(AutoCenterMode::On)
+}
+
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
         "# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned(),
@@ -2015,7 +2060,6 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
-        "vehicle_auto_center = 1".to_owned(),
         format!(
             "keyboard_driving = {}",
             if keyboard_driving { "1" } else { "0" }
@@ -2036,7 +2080,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
-        s.vehicle_auto_center = AutoCenterMode::On;
+        s.vehicle_auto_center = default_vehicle_auto_center();
         s.enabled = controls_mode() != ControlsMode::Pad;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
@@ -2045,8 +2089,8 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
 
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
-/// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
-/// the mouse and are left out, so their prompts keep the stick's picture.
+/// (`larp_game::prompts::use_bound_keys`). Right-stick directions include the
+/// keyboard fallback as well as mouse look.
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
     bound_keys_of(&cfg)
@@ -2086,6 +2130,17 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || cfg.left_trigger_vk == vk
+            || cfg.right_trigger_vk == vk
+            || [
+                &cfg.right_stick_up,
+                &cfg.right_stick_down,
+                &cfg.right_stick_left,
+                &cfg.right_stick_right,
+            ]
+            .iter()
+            .any(|vks| vks.contains(&vk))
+            || is_move_vk(cfg, vk)
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -2116,50 +2171,11 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
         (C::LeftStickRight, cfg.move_right.clone()),
+        (C::RightStickUp, cfg.right_stick_up.clone()),
+        (C::RightStickDown, cfg.right_stick_down.clone()),
+        (C::RightStickLeft, cfg.right_stick_left.clone()),
+        (C::RightStickRight, cfg.right_stick_right.clone()),
     ]
-}
-
-/// The keys each prompt context names (`larp_game::prompts::use_context_keys`):
-/// the menus' and the phone's, and the driver's / pilot's seat's when
-/// keyboard driving / flight keys are on.
-pub fn context_keys() -> Vec<(larp_game::prompts::Context, Vec<(larp_core::pad::PadControl, Vec<u8>)>)> {
-    use larp_game::prompts::Context;
-    let cfg = load_config();
-    let mut out = vec![
-        (Context::Menu, menu_bound_keys_of(&cfg)),
-        (Context::Phone, phone_bound_keys_of(&cfg)),
-    ];
-    if KEYBOARD_DRIVING.load(Ordering::Relaxed) {
-        out.push((Context::Vehicle, vehicle_bound_keys_of(&cfg)));
-        out.push((Context::Bicycle, bicycle_bound_keys_of(&cfg)));
-    }
-    if cfg.flight.any() {
-        out.push((Context::Flight, flight_bound_keys_of(&cfg)));
-    }
-    if cfg.parachute_keys() {
-        out.push((Context::Parachute, parachute_bound_keys_of(&cfg)));
-    }
-    out
-}
-
-/// Skydiving / under a parachute, as `eval_parachute_buttons` reads the
-/// keys: A the open keys and LMB (F names it, as GTA V's deploy), Y the
-/// open keys (detach), LT / RT the brake keys, RB LMB.
-fn parachute_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
-    use larp_core::pad::PadControl as C;
-    let free = Bindings {
-        buttons: cfg.buttons.iter().copied().filter(|&(vk, _)| !cfg.parachute_claims(vk)).collect(),
-        ..cfg.clone()
-    };
-    let mut keys = bound_keys_of(&free);
-    let mut open = cfg.parachute_open_vks.clone();
-    open.push(0x01);
-    put_first(&mut keys, C::A, &open);
-    put_first(&mut keys, C::Y, &cfg.parachute_open_vks);
-    put_first(&mut keys, C::RightShoulder, &[0x01]);
-    set_keys(&mut keys, C::LeftTrigger, &cfg.parachute_brake_left_vks);
-    set_keys(&mut keys, C::RightTrigger, &cfg.parachute_brake_right_vks);
-    keys
 }
 
 /// Whether a parachute key is bound (`parachute_open` / `_brake_left` /
@@ -2168,284 +2184,482 @@ pub fn parachute_keys_wanted() -> bool {
     mnk_enabled() && load_config().parachute_keys()
 }
 
-/// Where prompts are shown now, as the keys are read (`mnk_pad`): 0 play,
-/// 1 a menu, 3 the driver's seat, 4 the pilot's seat (`prompts::Context`).
-static PROMPT_CONTEXT: AtomicU8 = AtomicU8::new(0);
-
-/// The prompt context the keys are read in now (`crate::promptsremap`).
-pub fn prompt_context() -> larp_game::prompts::Context {
-    larp_game::prompts::Context::from_u8(PROMPT_CONTEXT.load(Ordering::Relaxed))
+/// Where the keys are read: the seat whose keys act, or a menu (the branch
+/// `keys_to_pad` takes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Mode {
+    #[default]
+    Foot = 0,
+    Menu = 1,
+    Driver = 2,
+    Cyclist = 3,
+    Pilot = 4,
+    Parachute = 5,
 }
 
-/// `keys` with `first` put in front of `control`'s keys (each once).
-fn put_first(
-    keys: &mut [(larp_core::pad::PadControl, Vec<u8>)],
-    control: larp_core::pad::PadControl,
-    first: &[u8],
-) {
-    if let Some((_, list)) = keys.iter_mut().find(|(c, _)| *c == control) {
-        let mut front: Vec<u8> = Vec::new();
-        for &vk in first {
-            if vk != 0 && !front.contains(&vk) {
-                front.push(vk);
-            }
-        }
-        for &vk in list.iter() {
-            if !front.contains(&vk) {
-                front.push(vk);
-            }
-        }
-        *list = front;
-    }
-}
+impl Mode {
+    pub const ALL: [Mode; 6] = [Mode::Foot, Mode::Menu, Mode::Driver, Mode::Cyclist, Mode::Pilot, Mode::Parachute];
 
-/// `control`'s keys set to `keys` (each once, none zero).
-fn set_keys(
-    keys: &mut [(larp_core::pad::PadControl, Vec<u8>)],
-    control: larp_core::pad::PadControl,
-    to: &[u8],
-) {
-    if let Some((_, list)) = keys.iter_mut().find(|(c, _)| *c == control) {
-        list.clear();
-        for &vk in to {
-            if vk != 0 && !list.contains(&vk) {
-                list.push(vk);
-            }
+    /// The branch `keys_to_pad` takes for these flags, in its order.
+    fn of(flying: bool, in_menu: bool, cycling: bool, parachuting: bool, driving: bool) -> Mode {
+        if flying {
+            Mode::Pilot
+        } else if in_menu {
+            Mode::Menu
+        } else if cycling {
+            Mode::Cyclist
+        } else if parachuting {
+            Mode::Parachute
+        } else if driving {
+            Mode::Driver
+        } else {
+            Mode::Foot
         }
     }
+
+    pub fn from_u8(v: u8) -> Mode {
+        Mode::ALL.get(usize::from(v)).copied().unwrap_or_default()
+    }
 }
 
-/// The phone's (and a menu input's out of menus): [`bound_keys`] with Enter
-/// for A, Backspace for B and the arrows for the D-pad first.
-fn phone_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
-    use larp_core::pad::PadControl as C;
-    let mut keys = bound_keys_of(cfg);
-    for (control, first) in [
-        (C::A, 0x0D),
-        (C::B, 0x08),
-        (C::Up, 0x26),
-        (C::Down, 0x28),
-        (C::Left, 0x25),
-        (C::Right, 0x27),
-    ] {
-        if keys.iter().any(|(c, list)| *c == control && list.contains(&first)) {
-            put_first(&mut keys, control, &[first]);
+/// How the keys are read: everything `keys_to_pad` reads besides the keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Reading {
+    pub mode: Mode,
+    /// The cinematic camera at the wheel: Shift / Ctrl and the handbrake key keep their on-foot keys.
+    pub cinematic: bool,
+    /// The radial (weapon / radio) wheel is open.
+    pub wheel_open: bool,
+    pub map_open: bool,
+    pub direct_active: bool,
+    /// A key bound to LB (the weapon / item wheel) held at the wheel or on a
+    /// bicycle, 0 for none (and elsewhere, where it changes nothing): the horn,
+    /// radio and headlights keys then keep their on-foot actions.
+    pub lb_vk: u8,
+    /// In the pilot's seat, no wheel on the ground: the yaw keys are the rudder
+    /// alone, not the stick too.
+    pub airborne: bool,
+}
+
+impl Reading {
+    /// The reading as one number (for the prompts' rebuild and the log).
+    pub fn code(&self) -> u32 {
+        self.mode as u32
+            | u32::from(self.airborne) << 3
+            | u32::from(self.cinematic) << 4
+            | u32::from(self.wheel_open) << 5
+            | u32::from(self.map_open) << 6
+            | u32::from(self.direct_active) << 7
+            | u32::from(self.lb_vk) << 8
+    }
+
+    pub fn from_code(code: u32) -> Reading {
+        Reading {
+            mode: Mode::from_u8((code & 0x7) as u8),
+            airborne: code & 1 << 3 != 0,
+            cinematic: code & 1 << 4 != 0,
+            wheel_open: code & 1 << 5 != 0,
+            map_open: code & 1 << 6 != 0,
+            direct_active: code & 1 << 7 != 0,
+            lb_vk: (code >> 8) as u8,
         }
     }
-    keys
-}
 
-/// The driver's seat with keyboard driving, as `eval_buttons` (driving) and
-/// `apply_driving_overrides` read the keys: W / S the triggers, Shift / Ctrl
-/// the left stick, the handbrake A, horn / radio / headlights LS / D-pad
-/// Left / B, LMB RB.
-fn vehicle_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
-    use larp_core::pad::PadControl as C;
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let wheel_key = |vk: u8| {
-        cfg.horn_vks.contains(&vk) || cfg.radio_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)
-    };
-    let free = Bindings {
-        buttons: cfg
-            .buttons
-            .iter()
-            .copied()
-            .filter(|&(vk, _)| {
-                !lean_key(vk) && !(cfg.handbrake_vk != 0 && vk == cfg.handbrake_vk) && !wheel_key(vk)
-            })
-            .collect(),
-        ..cfg.clone()
-    };
-    let mut keys = bound_keys_of(&free);
-    put_first(&mut keys, C::A, &[cfg.handbrake_vk]);
-    put_first(&mut keys, C::LeftStick, &cfg.horn_vks);
-    put_first(&mut keys, C::Left, &cfg.radio_vks);
-    if cfg.headlights_bit == X {
-        // The Classic scheme's X at the wheel: headlights (tap), duck (hold).
-        put_first(&mut keys, C::X, &cfg.headlights_vks);
-    } else {
-        // Headlights after the play keys of B (R): R lights them too.
-        let b_play: Vec<u8> =
-            keys.iter().find(|(c, _)| *c == C::B).map(|(_, l)| l.clone()).unwrap_or_default();
-        set_keys(&mut keys, C::B, &[b_play, cfg.headlights_vks.clone()].concat());
+    /// In `mode` with nothing else on (no menu flags, no key held), the mouse camera as it is.
+    pub fn seated(mode: Mode) -> Reading {
+        Reading { mode, direct_active: crate::mousehook::active(), ..Reading::default() }
     }
-    put_first(&mut keys, C::RightShoulder, &[0x01]);
-    set_keys(&mut keys, C::RightTrigger, &[cfg.move_up.clone(), vec![cfg.right_trigger_vk]].concat());
-    set_keys(&mut keys, C::LeftTrigger, &[cfg.move_down.clone(), vec![cfg.left_trigger_vk]].concat());
-    set_keys(&mut keys, C::LeftStickUp, &[0x10]);
-    set_keys(&mut keys, C::LeftStickDown, &[0x11]);
-    keys
-}
 
-/// The pilot's seat with flight keys, as `eval_flight_buttons` and
-/// `apply_flight_overrides` read them: a flight key does only its flying.
-fn flight_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
-    use larp_core::pad::PadControl as C;
-    let f = &cfg.flight;
-    let free = Bindings {
-        buttons: cfg.buttons.iter().copied().filter(|&(vk, _)| !f.claims(vk)).collect(),
-        focus_vks: cfg.focus_vks.iter().copied().filter(|&vk| !f.claims(vk)).collect(),
-        ..cfg.clone()
-    };
-    let mut keys = bound_keys_of(&free);
-    put_first(&mut keys, C::X, &f.yaw_left);
-    put_first(&mut keys, C::B, &f.yaw_right);
-    put_first(&mut keys, C::RightShoulder, &f.fire);
-    // The gear first (G in GTA V); Ctrl, L3 on foot, lowers it as well.
-    put_first(&mut keys, C::LeftStick, &f.gear);
-    put_first(&mut keys, C::RightTrigger, &f.throttle_up);
-    put_first(&mut keys, C::LeftTrigger, &f.throttle_down);
-    let stick = |flight: &[u8], move_keys: &[u8]| -> Vec<u8> {
-        let mut list = flight.to_vec();
-        list.extend(move_keys.iter().copied().filter(|&vk| !f.claims(vk)));
-        list
-    };
-    set_keys(&mut keys, C::LeftStickUp, &stick(&f.pitch_down, &cfg.move_up));
-    set_keys(&mut keys, C::LeftStickDown, &stick(&f.pitch_up, &cfg.move_down));
-    let (mut left, mut right) = (stick(&f.roll_left, &cfg.move_left), stick(&f.roll_right, &cfg.move_right));
-    if cfg.flight_yaw_steers {
-        left.extend(&f.yaw_left);
-        right.extend(&f.yaw_right);
+    /// What decides which key presses which button: the map's flag only moves the mouse wheel.
+    fn for_keys(self) -> Reading {
+        Reading { map_open: false, ..self }
     }
-    set_keys(&mut keys, C::LeftStickLeft, &left);
-    set_keys(&mut keys, C::LeftStickRight, &right);
-    // Leaving the aircraft: F first, as GTA V names it (E acts as well).
-    put_first(&mut keys, C::Y, &[b'F']);
-    keys
 }
 
-fn menu_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
-    use larp_core::pad::PadControl as C;
-    bound_keys_of(cfg)
-        .into_iter()
-        .map(|(control, keys)| {
-            let tabs: &[u8] = match control {
-                C::LeftShoulder => &cfg.menu_left_vks,
-                C::RightShoulder => &cfg.menu_right_vks,
-                _ => &[],
-            };
-            let first: &[u8] = match control {
-                C::A => &[0x0D],
-                C::B => &[0x08],
-                C::Up => &[0x26],
-                C::Down => &[0x28],
-                C::Left => &[0x25],
-                C::Right => &[0x27],
-                _ => &[],
-            };
-            let mut out: Vec<u8> = tabs.to_vec();
-            // GTA V's frontend keys first (Caps Lock after the play keys of
-            // View: V names it as well and V is the icon play draws).
-            if cfg.gtav_menus {
-                for (vk, bit) in GTAV_MENU_KEYS {
-                    if bit_control(bit) == Some(control) && vk != 0x14 && !matches!(vk, 0xA0..=0xA3) && !out.contains(&vk) {
-                        out.push(vk);
-                    }
-                }
-            }
-            for &vk in first {
-                if keys.contains(&vk) && !out.contains(&vk) {
-                    out.push(vk);
-                }
-            }
-            for &vk in &keys {
-                // The mouse buttons stay the triggers in a menu.
-                let kept = !cfg.menu_claims(vk) || matches!(vk, 0x01 | 0x02);
-                if kept && !out.contains(&vk) {
-                    out.push(vk);
-                }
-            }
-            if cfg.gtav_menus {
-                let more: &[u8] = match control {
-                    C::View => &[0x14],
-                    C::LeftTrigger => &[GTAV_MENU_LT],
-                    C::RightTrigger => &[GTAV_MENU_RT],
-                    _ => &[],
-                };
-                for &vk in more {
-                    if !out.contains(&vk) {
-                        out.push(vk);
-                    }
-                }
-            }
-            (control, out)
-        })
-        .collect()
+/// The reading of the last poll (`Reading::code`); `u32::MAX` before any.
+static READING: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn store_reading(r: Reading) {
+    let code = r.code();
+    if READING.swap(code, Ordering::Relaxed) != code {
+        tracing::debug!(?r, "mouse & keyboard: keys read as");
+    }
 }
 
-/// The pad control a button bit is.
-fn bit_control(bit: u32) -> Option<larp_core::pad::PadControl> {
+/// How the keys are read now (`mnk_pad`'s last poll; on foot before it).
+pub fn reading_now() -> Reading {
+    match READING.load(Ordering::Relaxed) {
+        u32::MAX => Reading::seated(Mode::Foot),
+        code => Reading::from_code(code),
+    }
+}
+
+/// The key bound to LB held now, 0 for none.
+fn held_lb_vk(cfg: &Bindings, keys: &[KeyState], mb: u32) -> u8 {
+    cfg.buttons
+        .iter()
+        .find(|&&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
+        .map_or(0, |&(vk, _)| vk)
+}
+
+/// What `keys_to_pad` gives: buttons, triggers and the left stick.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct KeyPad {
+    buttons: u32,
+    left_trigger: f32,
+    right_trigger: f32,
+    left_x: f32,
+    left_y: f32,
+}
+
+/// A mouse button as the prompts name it (a virtual-key code) and its bit.
+fn mouse_bit(vk: u8) -> Option<u32> {
+    match vk {
+        0x01 => Some(MB_LEFT),
+        0x02 => Some(MB_RIGHT),
+        0x04 => Some(MB_MIDDLE),
+        0x05 => Some(MB_X1),
+        0x06 => Some(MB_X2),
+        _ => None,
+    }
+}
+
+/// The pad `keys_to_pad` makes with the keys and mouse buttons `down` held, read as `r`.
+fn pad_down(cfg: &Bindings, r: &Reading, down: &[u8]) -> KeyPad {
+    let keys: Vec<KeyState> = down
+        .iter()
+        .filter(|&&vk| mouse_bit(vk).is_none())
+        .map(|&vk| KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false })
+        .collect();
+    let mb = down.iter().filter_map(|&vk| mouse_bit(vk)).fold(0, |all, bit| all | bit);
+    keys_to_pad(cfg, &keys, mb, r, 0)
+}
+
+/// The button bit of a control that is a button.
+fn button_bit(control: larp_core::pad::PadControl) -> Option<u32> {
     use larp_core::pad::PadControl as C;
-    Some(match bit {
-        A => C::A,
-        B => C::B,
-        X => C::X,
-        Y => C::Y,
-        LEFT_SHOULDER => C::LeftShoulder,
-        RIGHT_SHOULDER => C::RightShoulder,
-        LEFT_STICK => C::LeftStick,
-        RIGHT_STICK => C::RightStick,
-        UP => C::Up,
-        DOWN => C::Down,
-        LEFT => C::Left,
-        RIGHT => C::Right,
-        MENU => C::Menu,
-        VIEW => C::View,
+    Some(match control {
+        C::A => A,
+        C::B => B,
+        C::X => X,
+        C::Y => Y,
+        C::Up => UP,
+        C::Down => DOWN,
+        C::Left => LEFT,
+        C::Right => RIGHT,
+        C::LeftShoulder => LEFT_SHOULDER,
+        C::RightShoulder => RIGHT_SHOULDER,
+        C::LeftStick => LEFT_STICK,
+        C::RightStick => RIGHT_STICK,
+        C::Menu => MENU,
+        C::View => VIEW,
         _ => return None,
     })
 }
 
-/// A bicycle's (keyboard driving, the title's Classic scheme): A pedals
-/// (W), X bunnyhops (Space), LT / RT the rear / front brakes (S / the
-/// front brake keys), L3 the bell (the horn keys), LMB the attack (RB).
-fn bicycle_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+/// Whether `pad` presses `control` where `base` does not. The right stick is
+/// the mouse: no key is taken as one of its directions here.
+fn presses(pad: &KeyPad, base: &KeyPad, control: larp_core::pad::PadControl) -> bool {
     use larp_core::pad::PadControl as C;
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let free = Bindings {
-        buttons: cfg
-            .buttons
-            .iter()
-            .copied()
-            .filter(|&(vk, _)| {
-                !lean_key(vk)
-                    && !cfg.bicycle_front_brake_vks.contains(&vk)
-                    && !cfg.horn_vks.contains(&vk)
-                    && !cfg.headlights_vks.contains(&vk)
-            })
-            .collect(),
-        ..cfg.clone()
-    };
-    let mut keys = bound_keys_of(&free);
-    put_first(&mut keys, C::A, &cfg.move_up);
-    put_first(&mut keys, C::LeftStick, &cfg.horn_vks);
-    put_first(&mut keys, C::RightShoulder, &[0x01]);
-    set_keys(&mut keys, C::LeftTrigger, &[cfg.move_down.clone(), vec![cfg.left_trigger_vk]].concat());
-    let mut front = cfg.bicycle_front_brake_vks.clone();
-    front.push(cfg.right_trigger_vk);
-    set_keys(&mut keys, C::RightTrigger, &front);
-    set_keys(&mut keys, C::LeftStickUp, &[0x10]);
-    set_keys(&mut keys, C::LeftStickDown, &[0x11]);
-    keys
+    if let Some(bit) = button_bit(control) {
+        return pad.buttons & bit != 0 && base.buttons & bit == 0;
+    }
+    match control {
+        C::LeftTrigger => pad.left_trigger > 0.5 && base.left_trigger <= 0.5,
+        C::RightTrigger => pad.right_trigger > 0.5 && base.right_trigger <= 0.5,
+        C::LeftStickUp => pad.left_y > 0.5 && base.left_y <= 0.5,
+        C::LeftStickDown => pad.left_y < -0.5 && base.left_y >= -0.5,
+        C::LeftStickLeft => pad.left_x < -0.5 && base.left_x >= -0.5,
+        C::LeftStickRight => pad.left_x > 0.5 && base.left_x <= 0.5,
+        _ => false,
+    }
 }
+
+/// The keys tried: every key the prompts can name, Shift / Ctrl / Alt as the
+/// host reports them (left and right, `key_held`), and the mouse buttons.
+fn candidate_keys() -> &'static [u8] {
+    static KEYS: OnceLock<Vec<u8>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        (0x01u8..=0xFE)
+            .filter(|&vk| !matches!(vk, 0x10..=0x12) && larp_game::prompts::key_name(vk).is_some())
+            .collect()
+    })
+}
+
+/// Which keys a prompt names first when several press its control there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Prefer {
+    /// The phone's and the menus' inputs: Enter, Backspace and the arrows
+    /// first, then as [`Prefer::Seat`].
+    Menu,
+    /// The keys that press it only where the keys are read now (the handbrake,
+    /// the horn at the wheel, a menu's tab keys), then the on-foot keys.
+    Seat,
+    /// The on-foot keys that press it there too, then the others.
+    Foot,
+}
+
+impl Prefer {
+    pub const ALL: [Prefer; 3] = [Prefer::Menu, Prefer::Seat, Prefer::Foot];
+}
+
+/// Menu and phone prompts name these first when they press the button.
+const MENU_FIRST: [u8; 6] = [0x0D, 0x08, 0x26, 0x28, 0x25, 0x27];
+
+/// Each control and the keys that press it when the keys are read as `r`
+/// (its LB key kept down): each key held alone through `keys_to_pad`, in key
+/// code order.
+fn pressing_keys(cfg: &Bindings, r: &Reading) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let held: Vec<u8> = (r.lb_vk != 0).then_some(r.lb_vk).into_iter().collect();
+    let base = pad_down(cfg, r, &held);
+    let mut out: Vec<(C, Vec<u8>)> = C::ALL.iter().map(|&c| (c, Vec::new())).collect();
+    // The LB key held presses LB: a prompt for LB names it.
+    if base.buttons & LEFT_SHOULDER != 0
+        && let Some((_, keys)) = out.iter_mut().find(|(c, _)| *c == C::LeftShoulder)
+    {
+        keys.extend(held.iter().copied());
+    }
+    for &vk in candidate_keys() {
+        if held.contains(&vk) {
+            continue;
+        }
+        let mut down = held.clone();
+        down.push(vk);
+        let pad = pad_down(cfg, r, &down);
+        for (control, keys) in &mut out {
+            if presses(&pad, &base, *control) {
+                keys.push(vk);
+            }
+        }
+    }
+    out
+}
+
+/// Left and right modifier keys are one key to the player.
+fn same_key(vk: u8) -> u8 {
+    match vk {
+        0x10 | 0xA1 => 0xA0,
+        0x11 | 0xA3 => 0xA2,
+        0x12 | 0xA5 => 0xA4,
+        other => other,
+    }
+}
+
+/// `here` ([`pressing_keys`] where the keys are read) put best first as
+/// `prefer` says; `foot` is what presses each control on foot and `hints`
+/// the bindings' own order of each control's keys (its named action first).
+fn ordered(
+    here: Vec<(larp_core::pad::PadControl, Vec<u8>)>,
+    foot: &[(larp_core::pad::PadControl, Vec<u8>)],
+    hints: &[(larp_core::pad::PadControl, Vec<u8>)],
+    prefer: Prefer,
+) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    here.into_iter()
+        .map(|(control, mut keys)| {
+            let on_foot: &[u8] = foot.iter().find(|(c, _)| *c == control).map_or(&[], |(_, k)| k);
+            let hint: &[u8] = hints.iter().find(|(c, _)| *c == control).map_or(&[], |(_, k)| k);
+            let hint_at = |vk: u8| hint.iter().position(|&h| same_key(h) == same_key(vk));
+            let foot_has = |vk: u8| on_foot.iter().any(|&f| same_key(f) == same_key(vk));
+            keys.sort_by_key(|&vk| {
+                let menu = (prefer == Prefer::Menu).then(|| MENU_FIRST.iter().position(|&m| m == vk)).flatten();
+                let at = hint_at(vk).unwrap_or(usize::MAX);
+                let group = match (menu, prefer, foot_has(vk)) {
+                    (Some(_), _, _) => 0,
+                    (None, Prefer::Foot, true) | (None, Prefer::Menu | Prefer::Seat, false) => 1,
+                    (None, _, _) => 2,
+                };
+                (group, menu.unwrap_or(0), at, vk)
+            });
+            keys.dedup_by_key(|vk| same_key(*vk));
+            (control, keys)
+        })
+        .collect()
+}
+
+/// Each control's keys when the keys are read as `r`, best first as
+/// `prefer` says: each found by holding it through `keys_to_pad`.
+fn probe_keys(cfg: &Bindings, r: Reading, prefer: Prefer) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    let foot = pressing_keys(cfg, &Reading { mode: Mode::Foot, cinematic: false, lb_vk: 0, airborne: false, ..r });
+    ordered(pressing_keys(cfg, &r), &foot, &bound_keys_of(cfg), prefer)
+}
+
+/// `probe_keys` for the bindings now, kept for each reading and preference
+/// until the bindings change.
+fn keys_by_control(r: Reading, prefer: Prefer) -> Arc<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
+    type Kept = HashMap<(u32, Prefer), Arc<Vec<(larp_core::pad::PadControl, Vec<u8>)>>>;
+    static KEPT: Mutex<(u64, Option<Kept>)> = Mutex::new((u64::MAX, None));
+    let r = r.for_keys();
+    let rev = CONFIG_REV.load(Ordering::Acquire);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.0 != rev || kept.1.is_none() {
+        *kept = (rev, Some(HashMap::new()));
+    }
+    let map = kept.1.as_mut().expect("just made");
+    if let Some(found) = map.get(&(r.code(), prefer)) {
+        return Arc::clone(found);
+    }
+    let cfg = load_config();
+    let found = Arc::new(probe_keys(&cfg, r, prefer));
+    map.insert((r.code(), prefer), Arc::clone(&found));
+    found
+}
+
+/// The readings a player can be in, as the prompts are drawn for them: each
+/// seat and the menus, at the wheel with the cinematic camera or not, with a
+/// key bound to LB held or none, the radial wheel open or not, the mouse
+/// camera direct or not.
+fn every_reading(cfg: &Bindings) -> Vec<Reading> {
+    let mut lb_keys = vec![0u8];
+    for &(vk, bit) in &cfg.buttons {
+        if bit == LEFT_SHOULDER && !lb_keys.contains(&vk) {
+            lb_keys.push(vk);
+        }
+    }
+    let mut out = Vec::new();
+    for mode in Mode::ALL {
+        // A seat the bindings do not reach reads the keys on foot.
+        if (mode == Mode::Pilot && !cfg.flight.any()) || (mode == Mode::Parachute && !cfg.parachute_keys()) {
+            continue;
+        }
+        for cinematic in [false, true] {
+            if cinematic && mode != Mode::Driver {
+                continue;
+            }
+            for &lb_vk in &lb_keys {
+                if lb_vk != 0 && !matches!(mode, Mode::Driver | Mode::Cyclist) {
+                    continue;
+                }
+                for wheel_open in [false, true] {
+                    for direct_active in [false, true] {
+                        for airborne in [false, true] {
+                            if airborne && mode != Mode::Pilot {
+                                continue;
+                            }
+                            let r = Reading { mode, cinematic, lb_vk, wheel_open, map_open: false, direct_active, airborne };
+                            if !out.contains(&r) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every set of keys the prompts can name with `cfg`: play's (on foot, as a
+/// seat) first, then each other one some reading and preference gives, once
+/// each. `true` marks a seat's (not a menu's): its icons of several keys keep
+/// play's keys where those press them too.
+fn key_sets_of(cfg: &Bindings) -> Vec<(bool, Vec<(larp_core::pad::PadControl, Vec<u8>)>)> {
+    let hints = bound_keys_of(cfg);
+    let foot_of = |r: &Reading| pressing_keys(cfg, &Reading { mode: Mode::Foot, cinematic: false, lb_vk: 0, airborne: false, ..*r });
+    let play_reading = Reading::seated(Mode::Foot);
+    let play = ordered(pressing_keys(cfg, &play_reading), &foot_of(&play_reading), &hints, Prefer::Seat);
+    let mut sets = vec![(true, play)];
+    for r in every_reading(cfg) {
+        let here = pressing_keys(cfg, &r);
+        let foot = foot_of(&r);
+        for prefer in Prefer::ALL {
+            let set = (prefer != Prefer::Menu, ordered(here.clone(), &foot, &hints, prefer));
+            if !sets.contains(&set) {
+                sets.push(set);
+            }
+        }
+    }
+    sets
+}
+
+/// The sets of keys the prompts were given ([`prompt_keys`]), in context order.
+static GIVEN: OnceLock<Vec<(bool, Vec<(larp_core::pad::PadControl, Vec<u8>)>)>> = OnceLock::new();
+
+/// The keys the prompts name (`larp_game::prompts::use_bound_keys` and
+/// `use_context_keys`): play's, and each other set of keys some reading of
+/// the keys gives, as a context of its own. Every key in them presses its
+/// control as the keys are read there: each was found by pressing it.
+pub fn prompt_keys() -> (
+    Vec<(larp_core::pad::PadControl, Vec<u8>)>,
+    Vec<(larp_game::prompts::Context, bool, Vec<(larp_core::pad::PadControl, Vec<u8>)>)>,
+) {
+    let sets = GIVEN.get_or_init(|| key_sets_of(&load_config()));
+    let play = sets[0].1.clone();
+    let others = sets
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(at, (seat, keys))| (larp_game::prompts::Context(at as u16), *seat, keys.clone()))
+        .collect();
+    (play, others)
+}
+
+/// The context whose keys a prompt names when the keys are read as `r` and
+/// `prefer` says which first: the set given to the prompts that is the keys
+/// pressing each control there now. Play's when none is (the bindings
+/// changed since the prompts were drawn), with a warning.
+pub fn prompt_context(r: Reading, prefer: Prefer) -> larp_game::prompts::Context {
+    use larp_game::prompts::Context;
+    type Kept = HashMap<(u32, Prefer), Context>;
+    static KEPT: Mutex<(u64, Option<Kept>)> = Mutex::new((u64::MAX, None));
+    let Some(sets) = GIVEN.get() else {
+        return Context::PLAY;
+    };
+    let r = r.for_keys();
+    let rev = CONFIG_REV.load(Ordering::Acquire);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.0 != rev || kept.1.is_none() {
+        *kept = (rev, Some(HashMap::new()));
+    }
+    let map = kept.1.as_mut().expect("just made");
+    if let Some(&found) = map.get(&(r.code(), prefer)) {
+        return found;
+    }
+    let keys = keys_by_control(r, prefer);
+    let seat = prefer != Prefer::Menu;
+    let found = sets
+        .iter()
+        .position(|(s, k)| *s == seat && k == keys.as_ref())
+        .or_else(|| sets.iter().position(|(_, k)| k == keys.as_ref()))
+        .map_or_else(
+            || {
+                tracing::warn!(?r, ?prefer, "prompts: these keys were not drawn (the bindings changed since the start?); prompts name the on-foot keys");
+                Context::PLAY
+            },
+            |at| Context(at as u16),
+        );
+    map.insert((r.code(), prefer), found);
+    found
+}
+
 
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
+}
+
+fn reset_look_filter() {
+    let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+    f.vx = 0.0;
+    f.vy = 0.0;
+    f.last = None;
+    f.last_motion = None;
 }
 
 pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    WHEEL_GAP.store(false, Ordering::Relaxed);
+    MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+    *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     crate::mousehook::clear_motion();
-    let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
-    f.vx = 0.0;
-    f.vy = 0.0;
-    f.last = None;
-    f.last_motion = None;
+    reset_look_filter();
 }
 
 /// The saved look sensitivity (`controls.ini` `sensitivity`, `LARP_MOUSE_SENS`;
@@ -3106,6 +3320,19 @@ pub fn handle_window_message(
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
     }
 
+    if !menu_open
+        && matches!(
+            message,
+            wm::WM_LBUTTONDOWN
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_MBUTTONDOWN
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_MOUSEWHEEL
+        )
+    {
+        super::note_input(super::LastInput::KeyboardMouse);
+    }
+
     match message {
         wm::WM_SIZE | wm::WM_MOVE => {
             if owns_capture(target) {
@@ -3175,7 +3402,7 @@ pub fn handle_window_message(
                 }
                 return false;
             }
-            MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            mouse_down(MB_LEFT);
             false
         }
         wm::WM_LBUTTONUP => {
@@ -3186,7 +3413,7 @@ pub fn handle_window_message(
         }
         wm::WM_RBUTTONDOWN => {
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+                mouse_down(MB_RIGHT);
             }
             false
         }
@@ -3202,7 +3429,7 @@ pub fn handle_window_message(
                 return true;
             }
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+                mouse_down(MB_MIDDLE);
             }
             false
         }
@@ -3225,9 +3452,9 @@ pub fn handle_window_message(
             }
             if owns_capture(target) {
                 if hi == 1 {
-                    MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                    mouse_down(MB_X1);
                 } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                    mouse_down(MB_X2);
                 }
             }
             false
@@ -3324,6 +3551,9 @@ pub fn handle_window_message(
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
                 }
+                if deliberate_motion(dx, dy) {
+                    super::note_input(super::LastInput::KeyboardMouse);
+                }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
                     crate::mousehook::add_motion(dx, dy);
@@ -3395,7 +3625,16 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
+/// Whether a Windows Alt system chord (`Alt+Enter`, `Alt+Tab`, `Alt+F4`) is
+/// currently held, so those keys do not leak into gameplay bindings or stick drags.
+fn is_alt_system_chord(keys: &[KeyState]) -> bool {
+    key_held(keys, 0x12) && (key_held(keys, 0x0D) || key_held(keys, 0x09) || key_held(keys, 0x73))
+}
+
 fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
+    if matches!(vk, 0x09 | 0x0D | 0x12 | 0x73 | 0xA4 | 0xA5) && is_alt_system_chord(keys) {
+        return false;
+    }
     match vk {
         0x01 => mb & MB_LEFT != 0,
         0x02 => mb & MB_RIGHT != 0,
@@ -3410,6 +3649,16 @@ fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
     vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))
 }
 
+fn held_f32(keys: &[KeyState], mb: u32, vks: &[u8]) -> f32 {
+    if any_bound_vk_held(keys, mb, vks) { 1.0 } else { 0.0 }
+}
+
+/// Whether `vk` is one of the four movement keys, so a mouse button bound
+/// there does only that and not its default pad button.
+fn is_move_vk(cfg: &Bindings, vk: u8) -> bool {
+    [&cfg.move_up, &cfg.move_down, &cfg.move_left, &cfg.move_right].iter().any(|v| v.contains(&vk))
+}
+
 /// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
 fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
@@ -3419,9 +3668,41 @@ fn is_mouse_vk(vk: u8) -> bool {
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 
+fn mouse_stick_holds(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    direct_active: bool,
+    captured: bool,
+    map_open: bool,
+) -> (bool, bool, bool) {
+    let alt_chord = is_alt_system_chord(keys);
+    let rs_mouse_held = direct_active
+        && captured
+        && !alt_chord
+        && cfg.right_stick_mouse_vk != 0
+        && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk);
+    let drag_ok = captured && !map_open && !alt_chord;
+    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
+    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    (rs_mouse_held, left_drag_held, right_drag_held)
+}
+
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
+}
+
+/// Shift / Ctrl (either side): the lean keys at the wheel.
+fn is_lean_key(vk: u8) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+}
+
+/// A key (or mouse button) bound to LB, the weapon / item wheel, is held.
+fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons
+        .iter()
+        .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
 }
 
 fn eval_buttons(
@@ -3433,18 +3714,30 @@ fn eval_buttons(
     direct_active: bool,
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
-    let in_vehicle = driving;
+    // While the weapon / item wheel key (LB, Tab) is held they keep their on-foot action
+    // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
+    // otherwise turn into D-pad Left, so Tab + Q could not switch panels on a bike or in a car.
+    let lb_held = lb_key_held(cfg, keys, mb);
+    let in_vehicle = driving && !lb_held;
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    // In Cinematic Camera and the title's other non-gameplay vehicle cameras
+    // (body / mod shop menus) Shift / Ctrl keep their on-foot bindings too, so
+    // Classic PC Ctrl is B (back / exit) there (#3227, #3449; from #3247 by guhttps).
+    // With the weapon / item wheel key held the handbrake key keeps its on-foot
+    // action too, as the horn / radio keys do: Space is X there, which uses an
+    // item from the wheel; else no key pressed X at the wheel with Tab held
+    // (10 December: Zombix at the wheel took no key, its prompt named H).
+    let lean_key = is_lean_key;
+    let lean_active = driving && !cinematic;
+    let handbrake_active = lean_active && !lb_held && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && lean_key(vk))
+            !(lean_active && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
@@ -3470,7 +3763,7 @@ fn eval_buttons(
         buttons |= A;
     }
 
-    if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
+    if any_bound_vk_held(keys, mb, &cfg.focus_vks) {
         buttons |= LEFT_STICK | RIGHT_STICK;
     }
 
@@ -3484,6 +3777,15 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || [
+                &cfg.right_stick_up,
+                &cfg.right_stick_down,
+                &cfg.right_stick_left,
+                &cfg.right_stick_right,
+            ]
+            .iter()
+            .any(|vks| vks.contains(&vk))
+            || is_move_vk(cfg, vk)
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
                     || cfg.radio_vks.contains(&vk)
@@ -3519,28 +3821,23 @@ fn apply_driving_overrides(
             0.0
         }
     };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
-    };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
     if cinematic {
-        *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
+        *left_trigger = (*left_trigger).max(held_f32(keys, mb, &cfg.move_down));
+        *right_trigger = (*right_trigger).max(held_f32(keys, mb, &cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+        *left_trigger = on(cfg.left_trigger_vk).max(held_f32(keys, mb, &cfg.move_down));
+        *right_trigger = on(cfg.right_trigger_vk).max(held_f32(keys, mb, &cfg.move_up));
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
+        // Lean only with the gameplay camera; in a non-gameplay one the move keys
+        // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
+        *left_y = on(0x10) - on(0x11);
     }
-    *left_y = on(0x10) - on(0x11);
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3562,14 +3859,16 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 static PUZZLE_ASSIST: AtomicBool = AtomicBool::new(true);
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
-/// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
+/// Where the puzzle drag has put each stick (raw, before the dead-zone clear),
+/// and whether the right drag is the one pressed last.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DragSticks {
     left: Option<(f32, f32)>,
     right: Option<(f32, f32)>,
+    right_newest: bool,
 }
 
-static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
+static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None, right_newest: false });
 
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
@@ -3600,6 +3899,27 @@ fn advance_drag(slot: &mut Option<(f32, f32)>, held: bool, dx: f32, dy: f32, ran
     let pos = drag_step(slot.unwrap_or((0.0, 0.0)), dx, dy, range, invert_y);
     *slot = Some(pos);
     Some(drag_output(pos))
+}
+
+/// Advances both drags. With both held, the mouse moves only the one pressed
+/// last and the other stays where it was left, so a two-stick puzzle
+/// (hotwiring: each stick held at its own spot) can be set one stick at a time.
+fn advance_drags(d: &mut DragSticks, left_held: bool, right_held: bool, dx: f32, dy: f32, range: f32, invert_y: bool) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    if right_held && d.right.is_none() {
+        d.right_newest = true;
+    }
+    if left_held && d.left.is_none() {
+        d.right_newest = false;
+    }
+    let both = left_held && right_held;
+    let (left_moves, right_moves) = (!both || !d.right_newest, !both || d.right_newest);
+    let delta = |moves: bool| if moves { (dx, dy) } else { (0.0, 0.0) };
+    let (ldx, ldy) = delta(left_moves);
+    let (rdx, rdy) = delta(right_moves);
+    (
+        advance_drag(&mut d.left, left_held, ldx, ldy, range, invert_y),
+        advance_drag(&mut d.right, right_held, rdx, rdy, range, invert_y),
+    )
 }
 
 fn drag_range() -> f32 {
@@ -3775,13 +4095,20 @@ fn apply_flight_overrides(
     right_trigger: &mut f32,
     left_x: &mut f32,
     left_y: &mut f32,
+    airborne: bool,
 ) {
     let f = &cfg.flight;
-    let held = |vks: &[u8]| -> f32 { if any_bound_vk_held(keys, mb, vks) { 1.0 } else { 0.0 } };
+    let held = |vks: &[u8]| held_f32(keys, mb, vks);
     let free = |vks: &[u8]| -> f32 {
         if vks.iter().any(|&vk| !f.claims(vk) && bound_vk_held(keys, mb, vk)) { 1.0 } else { 0.0 }
     };
-    let steer = if cfg.flight_yaw_steers { held(&f.yaw_right) - held(&f.yaw_left) } else { 0.0 };
+    // The title turns an aircraft on the ground with the stick's sideways axis
+    // and rolls it with that axis in the air: the yaw keys push the stick only
+    // while one of its wheels touches the ground (not known: as before, so a
+    // plane on the ground still turns). In the air (`airborne`, the reading's)
+    // they are the rudder alone.
+    let on_ground = cfg.flight_yaw_steers && !airborne;
+    let steer = if on_ground { held(&f.yaw_right) - held(&f.yaw_left) } else { 0.0 };
     *left_x = (held(&f.roll_right) - held(&f.roll_left) + steer + free(&cfg.move_right) - free(&cfg.move_left))
         .clamp(-1.0, 1.0);
     *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&cfg.move_up) - free(&cfg.move_down)).clamp(-1.0, 1.0);
@@ -3808,6 +4135,46 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
+/// A mouse button went down (its window message): held, and pressed since
+/// the last poll, in one step.
+fn mouse_down(bit: u32) {
+    MOUSE_BUTTONS.fetch_or(bit | bit << PRESSED_SHIFT, Ordering::Relaxed);
+}
+
+/// The mouse buttons a poll sees: held now, or pressed since the last poll.
+/// Reading them and taking the presses is one step, so a press the poll sees
+/// held is taken with it and can't show again after its up.
+fn polled_mouse_buttons(captured: bool) -> u32 {
+    let state = MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
+    if captured {
+        (state | state >> PRESSED_SHIFT) & HELD
+    } else {
+        0
+    }
+}
+
+/// One wheel notch (`WHEEL_DELTA`, 120) a press, and a poll with none
+/// between two, so quick notches stay presses of their own (`taps` keeps
+/// them for the title) instead of merging into one long press. At most
+/// [`WHEEL_BACKLOG`] notches wait. Up / away from the player is positive.
+fn wheel_press() -> i32 {
+    const NOTCH: i32 = 120;
+    if WHEEL_GAP.swap(false, Ordering::Relaxed) {
+        return 0;
+    }
+    let mut notch = 0;
+    let _ = WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
+        notch = acc.clamp(-NOTCH, NOTCH);
+        let most = WHEEL_BACKLOG * NOTCH;
+        Some((acc - notch).clamp(-most, most))
+    });
+    WHEEL_GAP.store(notch != 0, Ordering::Relaxed);
+    notch
+}
+
+/// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
+const WHEEL_BACKLOG: i32 = 8;
+
 /// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
 /// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
 /// mouse button frees the hard mouse button; in the pilot's seat, any key or
@@ -3831,133 +4198,37 @@ fn trigger_for_seat(
     }
 }
 
-/// Keyboard arrow-style fallback for the right stick (`I/J/K/L`), normalized
-/// to the unit circle. While flying, any of `I/J/K/L` claimed by a pilot-seat
-/// flight bind (e.g. `flight_pitch_down = I`) is excluded so aircraft controls
-/// do not spin the camera.
-fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f32, f32) {
-    let axis = |vk: u8| -> f32 {
-        if !(flying && flight.claims(vk)) && key_held(keys, vk) {
+/// Keyboard fallback for the right stick (default `I/J/K/L`, rebindable in
+/// F10), normalized to the unit circle, used while the mouse is idle. Mouse
+/// buttons count too, like every other binding. While flying, any key claimed
+/// by a pilot-seat flight bind (e.g. `flight_pitch_down = I`) is excluded so
+/// aircraft controls do not spin the camera.
+fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool) -> (f32, f32) {
+    let axis = |vks: &[u8]| -> f32 {
+        if vks.iter().any(|&vk| !(flying && cfg.flight.claims(vk)) && bound_vk_held(keys, mb, vk)) {
             1.0
         } else {
             0.0
         }
     };
-    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
+    normalize_unit_circle(
+        axis(&cfg.right_stick_right) - axis(&cfg.right_stick_left),
+        axis(&cfg.right_stick_up) - axis(&cfg.right_stick_down),
+    )
 }
 
-/// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
-pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
-    let cfg = load_config();
-
-    let direct_active = crate::mousehook::active();
-    let captured = CAPTURED.load(Ordering::Relaxed);
-    let map_open = crate::mapmouse::is_map_active();
-    MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
-    LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
-    let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
-
-    let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
-    } else {
-        0
-    };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-
-    // A pause / shop / front-end menu or the map: no seat keys there (the
-    // title's pause flags stay down in its pause menu, so the seat would
-    // still read the driver's), and the menu tab keys page tabs.
-    crate::mousehook::log_ui_changes();
-    let other_menu = map_open || crate::vehicle::menu_up();
-    // Asked each poll, even on the map: it notes what leaves a held item's screen.
-    let hud_menu = crate::mousehook::is_menu_shown(other_menu);
-    let menu_shown = other_menu || hud_menu;
-    // Where the player sits, read only when a seat feature is on.
-    let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot
-        && !menu_shown
-        && (crate::vehicle::keyboard_driving() || cfg.flight.any())
-    {
-        crate::vehicle::seat()
-    } else {
-        crate::vehicle::Seat::None
-    };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
-    let cycling = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Cyclist;
-    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
-    // Skydiving or under a parachute (on foot, the parachute keys bound).
-    let parachuting = !menu_shown
-        && !force_on_foot
-        && seat == crate::vehicle::Seat::None
-        && cfg.parachute_keys()
-        && crate::vehicle::parachuting();
-    static WAS_PARACHUTING: AtomicBool = AtomicBool::new(false);
-    if WAS_PARACHUTING.swap(parachuting, Ordering::Relaxed) != parachuting {
-        tracing::info!(parachuting, "mouse & keyboard: parachute keys (F open / detach, Q / E brakes)");
-    }
-    // The prompts name the keys of where they are read now.
-    PROMPT_CONTEXT.store(
-        if menu_shown {
-            larp_game::prompts::Context::Menu
-        } else if parachuting {
-            larp_game::prompts::Context::Parachute
-        } else if driving {
-            larp_game::prompts::Context::Vehicle
-        } else if cycling {
-            larp_game::prompts::Context::Bicycle
-        } else if flying {
-            larp_game::prompts::Context::Flight
-        } else {
-            larp_game::prompts::Context::Play
-        } as u8,
-        Ordering::Relaxed,
-    );
-    let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
-
-    // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
-    // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
-    // steers the 360-degree analog right stick directly with the mouse.
-    let rs_mouse_held = direct_active
-        && captured
-        && cfg.right_stick_mouse_vk != 0
-        && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
-        && !key_held(keys, 0x0D) // don't collide with Alt+Enter
-        && !key_held(keys, 0x09); // don't collide with Alt+Tab
-    // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
-    // mouse places that stick, and it stays where the mouse leaves it.
-    let drag_ok = captured && !map_open;
-    // A puzzle reading a lock-pick stick (`crate::puzzle`): the mouse places that
-    // stick as a puzzle drag does, with no key held; the move keys keep the left one.
-    let puzzle = if drag_ok && !menu_shown && PUZZLE_ASSIST.load(Ordering::Relaxed) {
-        crate::puzzle::poll()
-    } else {
-        crate::puzzle::Puzzle::default()
-    };
-    let moving = on_any(&cfg.move_up) + on_any(&cfg.move_down) + on_any(&cfg.move_left) + on_any(&cfg.move_right) > 0.0;
-    let left_drag_held =
-        drag_ok && (any_bound_vk_held(keys, mb, &cfg.left_drag_vks) || (puzzle.mouse_left() && !moving));
-    let right_drag_held = drag_ok && (any_bound_vk_held(keys, mb, &cfg.right_drag_vks) || puzzle.mouse_right());
-    // The mouse is on a stick now, not the direct camera.
-    let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
-    let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
-    if mouse_on_pad && !was_on_pad {
-        crate::mousehook::clear_motion();
-    }
-
-    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
-    // Pause / front-end menus and the map: Q / E (menu_tab_left / _right) page tabs.
-    // In a menu the seat reads None, so this never meets driving or flying.
-    let in_menu = menu_shown && !force_on_foot && cfg.menu_tabs();
-    static WAS_MENU: AtomicBool = AtomicBool::new(false);
-    if WAS_MENU.swap(in_menu, Ordering::Relaxed) != in_menu {
-        tracing::info!(in_menu, map_open, "mouse & keyboard: menu keys (Q / E = LB / RB)");
-    }
+/// The buttons, triggers and left stick a pad gets from `keys` and the mouse
+/// buttons `mb` read as `r` reads them, `wheel` the mouse wheel's notches:
+/// what `mnk_pad` sends, before a puzzle's ramp, the map's clicks and the
+/// right stick. The prompts ask it too (`prompt_context`), so a prompt never names a
+/// key the pad does not take as that button.
+fn keys_to_pad(cfg: &Bindings, keys: &[KeyState], mb: u32, r: &Reading, wheel: i32) -> KeyPad {
+    let flying = r.mode == Mode::Pilot;
+    let in_menu = r.mode == Mode::Menu;
+    let cycling = r.mode == Mode::Cyclist;
+    let parachuting = r.mode == Mode::Parachute;
+    let driving = r.mode == Mode::Driver;
+    let (cinematic, wheel_open, map_open, direct_active) = (r.cinematic, r.wheel_open, r.map_open, r.direct_active);
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else if in_menu {
@@ -3970,7 +4241,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel != 0 {
         let aiming = !driving
             && !cycling
@@ -4001,8 +4271,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         // The brakes are the brake keys alone: LMB opens / fires, RMB aims nothing.
         (left_trigger, right_trigger) = parachute_triggers(&cfg, keys, mb);
     }
-    let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
-    let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
+    let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
+    let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
     if cycling {
         apply_bicycle_overrides(
             &cfg,
@@ -4036,16 +4306,147 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_x,
             &mut left_y,
+            r.airborne,
         );
+    }
+    KeyPad { buttons, left_trigger, right_trigger, left_x, left_y }
+}
+
+/// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
+pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+    let cfg = load_config();
+
+    let direct_active = crate::mousehook::active();
+    let captured = CAPTURED.load(Ordering::Relaxed);
+    let map_open = crate::mapmouse::is_map_active();
+    MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
+    LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+    let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
+
+    let mb = polled_mouse_buttons(captured);
+
+    // A pause / shop / front-end menu or the map: no seat keys there (the
+    // title's pause flags stay down in its pause menu, so the seat would
+    // still read the driver's), and the menu tab keys page tabs.
+    crate::mousehook::log_ui_changes();
+    let other_menu = map_open || crate::vehicle::menu_up();
+    // Asked each poll, even on the map: it notes what leaves a held item's screen.
+    let hud_menu = crate::mousehook::is_menu_shown(other_menu);
+    let menu_shown = other_menu || hud_menu;
+    // Where the player sits, read only when a seat feature is on.
+    let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
+    let seat = if !force_on_foot
+        && !menu_shown
+        && (crate::vehicle::keyboard_driving() || cfg.flight.any())
+    {
+        crate::vehicle::seat()
+    } else {
+        crate::vehicle::Seat::None
+    };
+    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let cycling = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Cyclist;
+    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    // Skydiving or under a parachute (on foot, the parachute keys bound).
+    let parachuting = !menu_shown
+        && !force_on_foot
+        && seat == crate::vehicle::Seat::None
+        && cfg.parachute_keys()
+        && crate::vehicle::parachuting();
+    static WAS_PARACHUTING: AtomicBool = AtomicBool::new(false);
+    if WAS_PARACHUTING.swap(parachuting, Ordering::Relaxed) != parachuting {
+        tracing::info!(parachuting, "mouse & keyboard: parachute keys (F open / detach, Q / E brakes)");
+    }
+    let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
+
+    // Right-Stick mouse hold (default Alt) and puzzle drag (`left_stick_drag` / `right_stick_drag`):
+    // temporarily pause direct camera look and steer the analog stick directly with the mouse,
+    // yielding to Windows Alt system chords (`Alt+Enter`, `Alt+Tab`, `Alt+F4`).
+    let (rs_mouse_held, left_drag_keys, right_drag_keys) =
+        mouse_stick_holds(&cfg, keys, mb, direct_active, captured, map_open);
+    let drag_ok = captured && !map_open;
+    // A puzzle reading a lock-pick stick (`crate::puzzle`): the mouse places that
+    // stick as a puzzle drag does, with no key held; the move keys keep the left one.
+    let puzzle = if drag_ok && !menu_shown && PUZZLE_ASSIST.load(Ordering::Relaxed) {
+        crate::puzzle::poll()
+    } else {
+        crate::puzzle::Puzzle::default()
+    };
+    let moving = [&cfg.move_up, &cfg.move_down, &cfg.move_left, &cfg.move_right]
+        .iter()
+        .any(|vks| held_f32(keys, mb, vks) > 0.0);
+    let left_drag_held = left_drag_keys || (drag_ok && puzzle.mouse_left() && !moving);
+    let right_drag_held = right_drag_keys || (drag_ok && puzzle.mouse_right());
+    // An activity that steers with the right stick (a script reads the look
+    // input, or its help text is shown: the pressure washer, meditation,
+    // arcade games, pool, ...): the mouse is the right stick as with Alt held,
+    // not the direct camera.
+    let look_stick = drag_ok && puzzle.look_stick;
+    // The mouse is on a stick now, not the direct camera.
+    let mouse_on_pad = rs_mouse_held || look_stick || left_drag_held || right_drag_held || flight_mouse;
+    let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
+    static WAS_WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
+    let was_wheel = WAS_WHEEL_OPEN.swap(wheel_open, Ordering::Relaxed);
+    if mouse_on_pad != was_on_pad || wheel_open != was_wheel {
+        crate::mousehook::clear_motion();
+        reset_look_filter();
+    }
+
+    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    // Pause / front-end menus and the map: Q / E (menu_tab_left / _right) page tabs.
+    // In a menu the seat reads None, so this never meets driving or flying.
+    let in_menu = menu_shown && !force_on_foot && cfg.menu_tabs();
+    static WAS_MENU: AtomicBool = AtomicBool::new(false);
+    if WAS_MENU.swap(in_menu, Ordering::Relaxed) != in_menu {
+        tracing::info!(in_menu, map_open, "mouse & keyboard: menu keys (Q / E = LB / RB)");
+    }
+    // How the keys are read now: the prompts ask the same (`prompt_context`), so a
+    // prompt names the key that presses its button as the keys are read now.
+    let reading = Reading {
+        mode: Mode::of(flying, in_menu, cycling, parachuting, driving),
+        cinematic,
+        wheel_open,
+        map_open,
+        direct_active,
+        lb_vk: if matches!(Mode::of(flying, in_menu, cycling, parachuting, driving), Mode::Driver | Mode::Cyclist) {
+            held_lb_vk(&cfg, keys, mb)
+        } else {
+            0
+        },
+        airborne: flying && crate::vehicle::aircraft_on_ground() == Some(false),
+    };
+    store_reading(reading);
+    let KeyPad { mut buttons, mut left_trigger, mut right_trigger, mut left_x, mut left_y } =
+        keys_to_pad(&cfg, keys, mb, &reading, wheel_press());
+    // LARP_PROMPTS_TRACE=1: the buttons the keys pressed, beside the prompts'
+    // icons in the log (what a prompt named against what its key did).
+    if crate::promptsremap::trace() {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        if LAST.swap(buttons, Ordering::Relaxed) != buttons {
+            let held: Vec<&str> = keys
+                .iter()
+                .filter_map(|k| larp_game::prompts::key_name(k.virtual_key))
+                .collect();
+            tracing::info!(
+                ?reading,
+                ?held,
+                mouse = mb,
+                buttons = format_args!("{buttons:#06x}"),
+                left_trigger,
+                right_trigger,
+                "prompts trace: keys pressed"
+            );
+        }
     }
 
     // A puzzle's triggers part-way (`crate::puzzle`): a held mouse button (or the
     // trigger's key) presses its trigger down over `puzzle_trigger_ms`; let go, it
     // comes back as slowly.
-    // A script's triggers (`SCRIPT_LT/RT`: a drill's "lightly hold", the gym's
-    // "gradually release") go part-way too, but not with a weapon out: aiming
-    // and shooting stay at once.
-    let script_part_way = puzzle.script_triggers && crate::vehicle::is_unarmed() != Some(false);
+    // A script's triggers (`SCRIPT_LT/RT`) go part-way only in a pressure
+    // activity (its help text shown: a drill's "lightly hold", the gym's
+    // "gradually release"), and not with a weapon out; everywhere else a mouse
+    // button presses them at once. A held trigger starts at
+    // `puzzle_trigger_start` at once, so the press counts with no wait.
+    let script_part_way = puzzle.script_part_way() && crate::vehicle::is_unarmed() != Some(false);
     if puzzle.triggers || script_part_way {
         (left_trigger, right_trigger) = crate::puzzle::trigger_ramp(left_trigger > 0.5, right_trigger > 0.5);
     } else {
@@ -4090,16 +4491,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
-        let range = drag_range();
-        let mut left = advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y);
-        let mut right = advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y);
+        let (mut left, mut right) =
+            advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y);
         // A stick puzzle that does not read the stick the mouse holds off
         // centre is over (`crate::puzzle::end_sticks`): the mouse turns the
         // camera again. A drag key held is the player's own drag.
         if puzzle.stale {
             let off = |s: Option<(f32, f32)>| s.is_some_and(|(x, y)| x.hypot(y) > crate::puzzle::STALE_DEFLECTION);
-            let by_left = left_drag_held && !any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-            let by_right = right_drag_held && !any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+            let by_left = left_drag_held && !left_drag_keys;
+            let by_right = right_drag_held && !right_drag_keys;
             if (by_left && off(left)) || (by_right && off(right)) {
                 crate::puzzle::end_sticks();
                 if by_left {
@@ -4135,10 +4535,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
 
-    // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
-    // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
+    // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
+    // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
+        (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -4184,10 +4584,71 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 }
 
 #[cfg(test)]
+static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct StoreTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_path: PathBuf,
+    prev_raw_text: String,
+    prev_entries: HashMap<String, String>,
+    prev_sens: f32,
+    prev_invert_y: bool,
+    prev_wheel_invert: bool,
+    prev_auto_center: AutoCenterMode,
+    prev_keyboard_driving: bool,
+    prev_enabled: bool,
+    prev_profile: Profile,
+    temp_dir: PathBuf,
+}
+
+#[cfg(test)]
+impl Drop for StoreTestGuard {
+    fn drop(&mut self) {
+        let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+        s.path = std::mem::take(&mut self.prev_path);
+        s.raw_text = std::mem::take(&mut self.prev_raw_text);
+        s.entries = std::mem::take(&mut self.prev_entries);
+        s.sens = self.prev_sens;
+        s.invert_y = self.prev_invert_y;
+        s.wheel_invert = self.prev_wheel_invert;
+        s.vehicle_auto_center = self.prev_auto_center;
+        s.keyboard_driving = self.prev_keyboard_driving;
+        s.enabled = self.prev_enabled;
+        s.profile = self.prev_profile;
+        s.bindings = Arc::new(build_bindings(&s.entries));
+        sync_atomics(&s);
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn isolate_store_for_test(tag: &str) -> StoreTestGuard {
+    let lock = MOUSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = std::env::temp_dir().join(format!("larp-store-{tag}-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+    StoreTestGuard {
+        _lock: lock,
+        prev_path: std::mem::replace(&mut s.path, temp_dir.join("controls.ini")),
+        prev_raw_text: s.raw_text.clone(),
+        prev_entries: s.entries.clone(),
+        prev_sens: s.sens,
+        prev_invert_y: s.invert_y,
+        prev_wheel_invert: s.wheel_invert,
+        prev_auto_center: s.vehicle_auto_center,
+        prev_keyboard_driving: s.keyboard_driving,
+        prev_enabled: s.enabled,
+        prev_profile: s.profile,
+        temp_dir,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     #[cfg(windows)]
@@ -4264,6 +4725,60 @@ mod tests {
 
         let unbound = build_bindings(&parse_ini_text("move_up = none\n"));
         assert!(unbound.move_up.is_empty());
+    }
+
+    #[test]
+    fn mouse_button_on_a_move_key_skips_its_default_pad_button() {
+        use larp_core::pad::PadControl as C;
+        let cfg = build_bindings(&parse_ini_text("move_up = W, Mouse4\n"));
+        assert_eq!(cfg.move_up, vec![b'W', 0x05]);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, false, false, false) & LEFT_SHOULDER, 0);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, true, false, false) & LEFT_SHOULDER, 0);
+        assert!(any_bound_vk_held(&[], MB_X1, &cfg.move_up));
+        let bound = bound_keys_of(&cfg);
+        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        assert!(keys_of(&bound, C::LeftStickUp).contains(&0x05));
+    }
+
+    #[test]
+    fn reset_leaves_vehicle_auto_center_to_the_launcher() {
+        // The settings store and launcher environment are process-wide. Give each
+        // case its own test process and a real controls.ini with an old override.
+        const CASE: &str = "LARP_TEST_RESET_CAMERA_EXPECTED";
+        if let Ok(expected) = std::env::var(CASE) {
+            let ini = PathBuf::from(std::env::var_os("LARP_CONTROLS_INI").unwrap());
+            assert!(ini.starts_with(std::env::temp_dir()));
+            assert_eq!(controls_path(), ini);
+            assert_eq!(vehicle_auto_center_mode(), AutoCenterMode::Auto);
+            let saved = reset_defaults().unwrap();
+            assert_eq!(saved, ini);
+            assert_eq!(vehicle_auto_center_mode().as_str(), expected);
+            let text = std::fs::read_to_string(saved).unwrap();
+            assert!(!parse_ini_text(&text).contains_key("vehicle_auto_center"));
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("larp-reset-camera-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("controls.ini");
+        let thread = std::thread::current();
+        for (value, expected) in [("0", "off"), ("1", "on")] {
+            std::fs::write(&ini, "vehicle_auto_center = auto\n").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture"])
+                .env("LARP_VEHICLE_AUTO_CENTER", value)
+                .env("LARP_CONTROLS_INI", &ini)
+                .env(CASE, expected)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4440,13 +4955,50 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
     }
 
+    /// 9soqko, 2026-12-09: on a bike, Tab opened the item wheel but Q (its
+    /// "next panel" RB prompt) did nothing, because Q was the radio key there.
+    #[test]
+    fn vehicle_keys_keep_their_on_foot_action_while_the_wheel_key_is_held() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let tab_q = [ks(0x09), ks(b'Q')];
+        // At the wheel, Tab + Q is LB + RB (switch the wheel's panel), not LB + D-pad Left.
+        assert_eq!(eval_buttons(&b, &tab_q, 0, true, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Q alone at the wheel is still the radio / vehicle menu.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        // On foot nothing changes.
+        assert_eq!(eval_buttons(&b, &tab_q, 0, false, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Tab + H at the wheel: H has no on-foot action, so no headlights (X) either.
+        assert_eq!(eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, true, false, false), LEFT_SHOULDER);
+    }
+
+    /// #3227 / #3449: in a non-gameplay vehicle camera (Cinematic Camera, shop
+    /// menus) Classic PC Ctrl is B, Shift is L3, and the left stick is left alone.
+    /// From #3247 by guhttps.
+    #[test]
+    fn lean_keys_keep_their_bindings_in_non_gameplay_vehicle_cameras() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        for vk in [0xA2u8, 0xA3] {
+            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, true, false);
+            assert_eq!(buttons, B);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.25);
+            apply_driving_overrides(&b, &[ks(vk)], 0, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, 0.25, "no lean in a non-gameplay camera");
+            // With the gameplay camera Ctrl still only leans.
+            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, false, false);
+            assert_eq!(buttons, 0);
+            apply_driving_overrides(&b, &[ks(vk)], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, -1.0);
+        }
+        assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, true, true, false), LEFT_STICK);
+    }
+
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
     #[test]
     fn the_gas_and_brake_rows_name_the_keyboard_driving_toggle() {
         for key in ["move_up", "move_down"] {
             let m = CONTROLS.iter().find(|m| m.key == key).expect("a row");
             assert!(m.about.contains("Keyboard driving"), "{key}: {}", m.about);
-            assert!(m.about.contains("restart"), "{key}: {}", m.about);
+            assert!(!m.about.contains("restart"), "{key}: {}", m.about);
         }
     }
 
@@ -4542,6 +5094,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_deliberate_mouse_movement_counts_as_using_the_mouse() {
+        assert!(!deliberate_motion(0, 0));
+        assert!(!deliberate_motion(1, -2));
+        assert!(deliberate_motion(-4, 0));
+        assert!(deliberate_motion(2, 2));
+        assert!(deliberate_motion(i32::MIN, i32::MIN));
+    }
+
+    #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
         let _guard = MOUSE_TEST_LOCK
             .lock()
@@ -4549,6 +5110,138 @@ mod tests {
         ARMED_AIMING.store(true, Ordering::Relaxed);
         discard_motion();
         assert!(!ARMED_AIMING.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn each_wheel_notch_is_a_press_of_its_own_and_a_long_scroll_is_cut_short() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        discard_motion();
+        // Three notches up between two polls, then one down.
+        WHEEL_ACCUM.store(3 * 120, Ordering::Relaxed);
+        let polls: Vec<i32> = (0..7).map(|_| wheel_press()).collect();
+        assert_eq!(polls, [120, 0, 120, 0, 120, 0, 0]);
+        WHEEL_ACCUM.fetch_add(-120, Ordering::Relaxed);
+        assert_eq!(wheel_press(), -120);
+        // A smooth-scrolling wheel's part notch is a press too.
+        assert_eq!(wheel_press(), 0);
+        WHEEL_ACCUM.store(30, Ordering::Relaxed);
+        assert_eq!(wheel_press(), 30);
+        // Twenty quick notches: one now and the backlog's.
+        discard_motion();
+        WHEEL_ACCUM.store(20 * 120, Ordering::Relaxed);
+        let presses = (0..60).filter(|_| wheel_press() != 0).count();
+        assert_eq!(presses, 1 + WHEEL_BACKLOG as usize);
+        discard_motion();
+    }
+
+    /// A button's up message (the window thread) between two polls.
+    fn mouse_up_for_test(bit: u32) {
+        MOUSE_BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn one_click_is_one_press_to_the_polls_in_every_order() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = MOUSE_BUTTONS.swap(0, Ordering::Relaxed);
+        let poll = || polled_mouse_buttons(true) & MB_LEFT != 0;
+        // Poll, down, poll (held), poll (held), up, poll.
+        let mut polls = vec![poll()];
+        mouse_down(MB_LEFT);
+        polls.push(poll());
+        polls.push(poll());
+        mouse_up_for_test(MB_LEFT);
+        polls.push(poll());
+        assert_eq!(polls, [false, true, true, false]);
+        // Down and up both between two polls (a burst after a stall).
+        mouse_down(MB_LEFT);
+        mouse_up_for_test(MB_LEFT);
+        assert_eq!([poll(), poll()], [true, false]);
+        // Not captured: the press is dropped, not kept for a later poll.
+        mouse_down(MB_LEFT);
+        mouse_up_for_test(MB_LEFT);
+        assert_eq!(polled_mouse_buttons(false), 0);
+        assert!(!poll());
+        MOUSE_BUTTONS.store(saved, Ordering::Relaxed);
+    }
+
+    /// The window thread's down message racing the title thread's poll:
+    /// whichever comes first, exactly one poll shows the click. A poll that
+    /// sees it held takes its press too, so the poll after its up does not
+    /// show it again.
+    #[test]
+    fn a_down_racing_a_poll_is_one_press() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 50_000;
+        // Round handshakes: a round starts when GO reaches its number and
+        // the down message is done when DOWN reaches it. Spinning on these
+        // starts both sides within a cache-line transfer of each other; a
+        // blocking barrier wakes them microseconds apart, wider than the race.
+        static GO: AtomicUsize = AtomicUsize::new(0);
+        static DOWN: AtomicUsize = AtomicUsize::new(0);
+        fn wait_for(flag: &AtomicUsize, round: usize) {
+            let mut spins = 0u32;
+            while flag.load(Ordering::Acquire) != round {
+                spins = spins.wrapping_add(1);
+                if spins % 4096 == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        fn pause(n: usize) {
+            for _ in 0..n {
+                std::hint::spin_loop();
+            }
+        }
+        // Round r delays one side by up to 63 pauses: the down message for
+        // even r, the poll for odd r, so they meet at many points.
+        fn delays(round: usize) -> (usize, usize) {
+            let d = (round / 2) % 64;
+            if round % 2 == 0 { (d, 0) } else { (0, d) }
+        }
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = MOUSE_BUTTONS.swap(0, Ordering::Relaxed);
+        GO.store(0, Ordering::Relaxed);
+        DOWN.store(0, Ordering::Relaxed);
+        let start = Arc::new(Barrier::new(2));
+        let window = {
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                for round in 1..=ROUNDS {
+                    wait_for(&GO, round);
+                    pause(delays(round).0);
+                    mouse_down(MB_LEFT);
+                    DOWN.store(round, Ordering::Release);
+                }
+            })
+        };
+        start.wait();
+        let mut wrong = Vec::new();
+        for round in 1..=ROUNDS {
+            MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            GO.store(round, Ordering::Release);
+            pause(delays(round).1);
+            let raced = polled_mouse_buttons(true) & MB_LEFT != 0;
+            wait_for(&DOWN, round);
+            mouse_up_for_test(MB_LEFT);
+            let polls = [raced, polled_mouse_buttons(true) & MB_LEFT != 0, polled_mouse_buttons(true) & MB_LEFT != 0];
+            if polls != [true, false, false] && polls != [false, true, false] {
+                wrong.push((round, polls));
+            }
+        }
+        window.join().unwrap();
+        MOUSE_BUTTONS.store(saved, Ordering::Relaxed);
+        assert!(wrong.is_empty(), "{} of {ROUNDS} rounds, first {:?}", wrong.len(), wrong.first());
     }
 
 
@@ -4611,6 +5304,10 @@ mod tests {
             move_right: vec![b'D'],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
+            right_stick_up: vec![b'I'],
+            right_stick_down: vec![b'K'],
+            right_stick_left: vec![b'J'],
+            right_stick_right: vec![b'L'],
             walk_vks: Vec::new(),
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
@@ -4659,8 +5356,10 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        // The mouse is the right stick: no keys, so its prompts stay a stick.
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
+        assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
     }
 
     #[test]
@@ -4738,6 +5437,17 @@ mod tests {
     }
 
     #[test]
+    fn example_controls_ini_leaves_the_variables_their_options() {
+        // A line in controls.ini wins over its variable (`store`), and the
+        // Keyboard + Mouse launchers set LARP_KEYBOARD_DRIVING=1 and
+        // LARP_VEHICLE_AUTO_CENTER=0: a copy of the example must not undo them.
+        let example = parse_ini_text(include_str!("../../../../../docs/controls.example.ini"));
+        for key in ["sensitivity", "mouse_sensitivity", "invert_y", "wheel_invert", "vehicle_auto_center", "keyboard_driving"] {
+            assert_eq!(example.get(key), None, "{key}");
+        }
+    }
+
+    #[test]
     fn melee_alias_and_mouse_button_trigger_binds() {
         assert_eq!(parse_vk("Mouse1"), Some(0x01));
         assert_eq!(parse_vk("LMB"), Some(0x01));
@@ -4753,6 +5463,20 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        // `right_stick_left = Mouse4`: Mouse4 moves the right stick only, and
+        // no longer also presses the LB fallback (the weapon wheel).
+        let b = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        // The prompts agree: Mouse4 shows on the right-stick row, not on LB.
+        use larp_core::pad::PadControl as C;
+        let bound = bound_keys_of(&b);
+        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![0x05]);
+        assert!(keys_of(&bound, C::RightShoulder).contains(&0x06));
+        // `rt = Mouse4`: the trigger claims Mouse4, so the LB prompt drops it too.
+        let b = build_bindings(&parse_ini_text("rt = Mouse4\n"));
+        assert!(!keys_of(&bound_keys_of(&b), C::LeftShoulder).contains(&0x05));
     }
 
     #[test]
@@ -4850,6 +5574,25 @@ mod tests {
         assert_eq!(AutoCenterMode::parse("invalid"), None);
 
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
+
+        let defaults = build_bindings(&HashMap::new());
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'K')], 0, false), (0.0, -1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'J')], 0, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'L')], 0, false), (1.0, 0.0));
+        let (x, y) = keyboard_right_stick(&defaults, &[ks(b'I'), ks(b'L')], 0, false);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-5);
+
+        let custom = build_bindings(&parse_ini_text(
+            "right_stick_up = U\nright_stick_down = N\nright_stick_left = H\nright_stick_right = K\n",
+        ));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'U')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'K')], 0, false), (1.0, 0.0));
+
+        // A mouse button bound to a direction moves the stick like a key.
+        let mouse = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
+        assert_eq!(keyboard_right_stick(&mouse, &[], MB_X1, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&mouse, &[], 0, false), (0.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
     }
@@ -4972,7 +5715,7 @@ mod tests {
         let (mut lt, mut rt) = (0.0, 0.0);
         let mut lx = 0.0;
         let mut ly = 0.0;
-        apply_flight_overrides(b, keys, mb, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly);
+        apply_flight_overrides(b, keys, mb, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly, false);
         (buttons, lt, rt, lx, ly)
     }
 
@@ -5009,7 +5752,7 @@ mod tests {
         for vk in [0x65, b'K'] {
             let held = [ks(b'W'), ks(vk)];
             assert_eq!(fly(&b, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
-            assert_eq!(ijkl_right_stick(&held, true, &b.flight), (0.0, 0.0));
+            assert_eq!(keyboard_right_stick(&b, &held, 0, true), (0.0, 0.0));
         }
         // Helicopter: climb and pitch forward together, without mouse input.
         assert_eq!(fly(&b, &[ks(b'W'), ks(b'I')], 0), (0, 0.0, 1.0, 0.0, 1.0));
@@ -5022,7 +5765,7 @@ mod tests {
         assert_eq!(fly(&b, &[ks(b'G')], 0).0, LEFT_STICK);
         // LMB / RMB keep RT / LT (the triggers mnk_pad sets are not cleared).
         let (mut buttons, mut lt, mut rt, mut lx, mut ly) = (0, 1.0, 1.0, 0.0, 0.0);
-        apply_flight_overrides(&b, &[], MB_LEFT | MB_RIGHT, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly);
+        apply_flight_overrides(&b, &[], MB_LEFT | MB_RIGHT, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly, false);
         assert_eq!((lt, rt), (1.0, 1.0));
         // Diagonals: nose up + roll right together.
         let (_, _, _, lx, ly) = fly(&b, &[ks(0x65), ks(0x66)], 0);
@@ -5072,6 +5815,34 @@ mod tests {
         assert_eq!(fly(&b, &[ks(b'G')], 0).0, LEFT_STICK);
     }
 
+    /// The keys the prompts name with a `controls.ini`, off the title:
+    /// `LARP_TEST_CONTROLS_INI` names it; the table goes to `LARP_TEST_PLAN_OUT`
+    /// (or the test's output): each reading and kind of prompt, each control's
+    /// keys best first.
+    #[test]
+    #[ignore = "needs a controls.ini (LARP_TEST_CONTROLS_INI)"]
+    fn prompt_keys_with_a_controls_ini() {
+        let ini = std::fs::read_to_string(std::env::var("LARP_TEST_CONTROLS_INI").unwrap()).unwrap();
+        let cfg = build_bindings(&parse_ini_text(&ini));
+        let name = |vk: u8| larp_game::prompts::key_name(vk).unwrap_or("?");
+        let mut table = String::new();
+        for r in every_reading(&cfg) {
+            for prefer in Prefer::ALL {
+                table.push_str(&format!("== {r:?} {prefer:?}\n"));
+                for (control, keys) in probe_keys(&cfg, r, prefer) {
+                    if !keys.is_empty() {
+                        let names: Vec<&str> = keys.iter().map(|&vk| name(vk)).collect();
+                        table.push_str(&format!("  {control:?}: {}\n", names.join(" ")));
+                    }
+                }
+            }
+        }
+        match std::env::var("LARP_TEST_PLAN_OUT") {
+            Ok(path) => std::fs::write(path, &table).unwrap(),
+            Err(_) => println!("{table}"),
+        }
+    }
+
     /// The prompt plan with the title's icon movie and a `controls.ini`, off
     /// the title: `LARP_TEST_ICON_MOVIE` and `LARP_TEST_CONTROLS_INI` name
     /// them; the table goes to `LARP_TEST_PLAN_OUT` (or the test's output).
@@ -5081,38 +5852,159 @@ mod tests {
         let movie = std::fs::read(std::env::var("LARP_TEST_ICON_MOVIE").unwrap()).unwrap();
         let ini = std::fs::read_to_string(std::env::var("LARP_TEST_CONTROLS_INI").unwrap()).unwrap();
         let cfg = build_bindings(&parse_ini_text(&ini));
-        use larp_game::prompts::Context;
-        let contexts = vec![
-            (Context::Menu, menu_bound_keys_of(&cfg)),
-            (Context::Phone, phone_bound_keys_of(&cfg)),
-            (Context::Vehicle, vehicle_bound_keys_of(&cfg)),
-            (Context::Bicycle, bicycle_bound_keys_of(&cfg)),
-            (Context::Flight, flight_bound_keys_of(&cfg)),
-            (Context::Parachute, parachute_bound_keys_of(&cfg)),
-        ];
-        let table = larp_game::prompts::describe_plan(&movie, &bound_keys_of(&cfg), &contexts).unwrap();
+        let sets = key_sets_of(&cfg);
+        let contexts: Vec<_> = sets
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(at, (seat, keys))| (larp_game::prompts::Context(at as u16), *seat, keys.clone()))
+            .collect();
+        let table = larp_game::prompts::describe_plan(&movie, &sets[0].1, &contexts).unwrap();
+        let table = format!("{} contexts\n{table}", contexts.len());
         match std::env::var("LARP_TEST_PLAN_OUT") {
             Ok(path) => std::fs::write(path, &table).unwrap(),
             Err(_) => println!("{table}"),
         }
     }
 
+    fn first(found: &[(larp_core::pad::PadControl, Vec<u8>)], control: larp_core::pad::PadControl) -> Option<u8> {
+        found.iter().find(|(c, _)| *c == control).and_then(|(_, keys)| keys.first().copied())
+    }
+
+    /// A prompt names a key that presses its control as the keys are read
+    /// then: for every reading and kind of prompt, every key named for every
+    /// control, held (with the LB key of the reading) through `keys_to_pad`.
+    #[test]
+    fn every_key_a_prompt_names_presses_its_control_where_it_is_named() {
+        for ini in ["", "menu_layout = gtav\nmenu_tab_left = Q\nmenu_tab_right = E\n", GTAV_LIKE] {
+            let cfg = build_bindings(&parse_ini_text(ini));
+            for r in every_reading(&cfg) {
+                for prefer in Prefer::ALL {
+                    let held: Vec<u8> = (r.lb_vk != 0).then_some(r.lb_vk).into_iter().collect();
+                    let base = pad_down(&cfg, &r, &held);
+                    for (control, keys) in probe_keys(&cfg, r, prefer) {
+                        for vk in keys {
+                            if held.contains(&vk) {
+                                // The LB key held: it is what presses LB there.
+                                assert!(control == larp_core::pad::PadControl::LeftShoulder && base.buttons & LEFT_SHOULDER != 0);
+                                continue;
+                            }
+                            let mut down = held.clone();
+                            down.push(vk);
+                            assert!(
+                                presses(&pad_down(&cfg, &r, &down), &base, control),
+                                "{r:?} {prefer:?}: {vk:#x} named for {control:?} does not press it"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A player's whole `controls.ini` (10 December): flight, parachute and
+    /// bicycle keys too.
+    const PLAYERS: &str = "profile = custom\nenter_vehicle = E, F\ninteract = none\ndpad_right = RIGHT, G\ndpad_up = UP, MOUSE3\ndpad_down = DOWN, Z\naim_key = none\nshoot_key = none\nnumber_keys = none\nwheel = gtav\nview = V, M\nmap = none\nmenu_layout = gtav\nmenu_tab_left = Q\nmenu_tab_right = E\nhorn = E\nradio_wheel = Q\nheadlights = H, X\nheadlights_button = x\nbicycle_front_brake = Q\nparachute_open = F\nparachute_brake_left = Q\nparachute_brake_right = E\nflight_throttle_up = W\nflight_throttle_down = S\nflight_yaw_left = A\nflight_yaw_right = D\nflight_yaw_steers = 1\nflight_roll_left = NUM4\nflight_roll_right = NUM6\nflight_pitch_down = NUM8\nflight_pitch_up = NUM5\nflight_fire = MOUSE1, SPACE\nflight_gear = G\nkeyboard_driving = 1\nvehicle_auto_center = auto\n";
+
+    /// No button that has a key on foot is left with none anywhere: in each
+    /// seat, a menu, the cinematic camera and with the item wheel's key held,
+    /// some key presses it (a prompt has a key to name, the player one to press).
+    #[test]
+    fn every_button_with_a_key_on_foot_has_one_in_every_reading() {
+        use larp_core::pad::PadControl as C;
+        for ini in [GTAV_LIKE, PLAYERS] {
+            let cfg = build_bindings(&parse_ini_text(ini));
+            let foot = probe_keys(&cfg, Reading::seated(Mode::Foot), Prefer::Seat);
+            for r in every_reading(&cfg) {
+                let here = probe_keys(&cfg, r, Prefer::Seat);
+                for (control, keys) in &foot {
+                    // The pad's Menu (pause) and View buttons only open screens.
+                    if keys.is_empty() || matches!(control, C::Menu) {
+                        continue;
+                    }
+                    assert!(
+                        first(&here, *control).is_some(),
+                        "{ini:?} {r:?}: {control:?} has no key there"
+                    );
+                }
+            }
+        }
+    }
+
+    /// GTA V's keys as the user's `controls.ini` has them (Classic at the wheel).
+    const GTAV_LIKE: &str = "menu_layout = gtav\nmenu_tab_left = Q\nmenu_tab_right = E\nkeyboard_driving = 1\nhorn = E\nradio = Q\nheadlights = H\n";
+
     #[test]
     fn menu_prompts_show_enter_backspace_the_arrows_and_the_tab_keys() {
         use larp_core::pad::PadControl as C;
-        let b = build_bindings(&parse_ini_text("menu_tab_left = Q\nmenu_tab_right = E\n"));
-        let menu = menu_bound_keys_of(&b);
-        assert_eq!(keys_of(&menu, C::A).first(), Some(&0x0D));
-        assert_eq!(keys_of(&menu, C::B).first(), Some(&0x08));
-        assert_eq!(keys_of(&menu, C::LeftShoulder).first(), Some(&b'Q'));
-        assert_eq!(keys_of(&menu, C::RightShoulder).first(), Some(&b'E'));
-        assert!(!keys_of(&menu, C::RightShoulder).contains(&b'Q'));
-        assert_eq!(keys_of(&menu, C::Right).first(), Some(&0x27));
-        // Play keeps its own: Shift for A, Q for RB, E for D-pad Right.
-        let play = bound_keys_of(&b);
-        assert_eq!(keys_of(&play, C::A).first(), Some(&0x10));
-        assert_eq!(keys_of(&play, C::RightShoulder).first(), Some(&b'Q'));
-        assert_eq!(keys_of(&play, C::Right).first(), Some(&b'E'));
+        let b = build_bindings(&parse_ini_text("menu_layout = gtav\nmenu_tab_left = Q\nmenu_tab_right = E\n"));
+        let menu = probe_keys(&b, Reading::seated(Mode::Menu), Prefer::Menu);
+        assert_eq!(first(&menu, C::A), Some(0x0D));
+        assert_eq!(first(&menu, C::B), Some(0x08));
+        assert_eq!(first(&menu, C::LeftShoulder), Some(b'Q'));
+        assert_eq!(first(&menu, C::RightShoulder), Some(b'E'));
+        assert_eq!(first(&menu, C::Right), Some(0x27));
+        // In a menu Shift is L3, Ctrl R3 and Caps Lock View (GTA V's frontend).
+        assert_eq!(first(&menu, C::LeftStick), Some(0xA0));
+        assert_eq!(first(&menu, C::RightStick), Some(0xA2));
+        assert_eq!(first(&menu, C::View), Some(0x14));
+        // On foot: Shift for A, Q for RB, E for D-pad Right.
+        let play = probe_keys(&b, Reading::seated(Mode::Foot), Prefer::Seat);
+        assert_eq!(first(&play, C::A), Some(0xA0));
+        assert_eq!(first(&play, C::RightShoulder), Some(b'Q'));
+        assert_eq!(first(&play, C::Right), Some(b'E'));
+    }
+
+    /// 10 December: at the wheel with the item wheel (Tab) held, the horn,
+    /// radio and headlights keys act on foot: an item's prompt named the
+    /// wheel's H (X) and F (Y), while E took the adrenaline.
+    #[test]
+    fn at_the_wheel_with_the_item_wheel_held_the_prompts_name_the_on_foot_keys() {
+        use larp_core::pad::PadControl as C;
+        let b = build_bindings(&parse_ini_text(GTAV_LIKE));
+        let lb = b.buttons.iter().find(|&&(_, bit)| bit == LEFT_SHOULDER).map(|&(vk, _)| vk).unwrap();
+        let wheel = Reading { lb_vk: lb, ..Reading::seated(Mode::Driver) };
+        let driving = probe_keys(&b, Reading::seated(Mode::Driver), Prefer::Seat);
+        let with_lb = probe_keys(&b, wheel, Prefer::Seat);
+        let foot = probe_keys(&b, Reading::seated(Mode::Foot), Prefer::Seat);
+        // No button the wheel has a key for loses every key with the item wheel's key held.
+        for (control, keys) in &driving {
+            if !keys.is_empty() {
+                assert!(first(&with_lb, *control).is_some(), "{control:?} has no key with LB held");
+            }
+        }
+        // LB names the key held.
+        assert_eq!(first(&with_lb, C::LeftShoulder), Some(lb));
+        // X (an item's use) is the on-foot X key (Space, the handbrake key at the
+        // wheel), not the headlights key H, which acts on foot there and has no action.
+        assert_eq!(first(&with_lb, C::X), first(&foot, C::X));
+        assert_eq!(first(&with_lb, C::X), Some(0x20));
+        let base = pad_down(&b, &wheel, &[lb]);
+        assert!(presses(&pad_down(&b, &wheel, &[lb, 0x20]), &base, C::X));
+        assert!(!presses(&pad_down(&b, &wheel, &[lb, b'H']), &base, C::X));
+        // Y is the horn key's on-foot action (E), not the wheel's F (the adrenaline, 10 December).
+        assert_eq!(first(&with_lb, C::Y), first(&foot, C::Y));
+        assert!(presses(&pad_down(&b, &wheel, &[lb, first(&foot, C::Y).unwrap()]), &base, C::Y));
+        // RB is the radio key's on-foot action (Q): the wheel's next panel.
+        assert!(with_lb.iter().any(|(c, k)| *c == C::RightShoulder && k.contains(&b'Q')));
+        // Without LB the wheel's own keys come first: the horn for L3.
+        assert_eq!(first(&driving, C::LeftStick).map(|vk| b.horn_vks.contains(&vk)), Some(true));
+    }
+
+    /// With the cinematic camera at the wheel Shift / Ctrl keep their on-foot
+    /// keys and the handbrake key its on-foot binding.
+    #[test]
+    fn the_cinematic_camera_names_the_keys_it_reads() {
+        use larp_core::pad::PadControl as C;
+        let b = build_bindings(&parse_ini_text(GTAV_LIKE));
+        let cine = probe_keys(&b, Reading { cinematic: true, ..Reading::seated(Mode::Driver) }, Prefer::Seat);
+        let drive = probe_keys(&b, Reading::seated(Mode::Driver), Prefer::Seat);
+        assert_eq!(first(&drive, C::LeftStickUp), Some(0xA0), "Shift leans at the wheel");
+        assert_ne!(first(&cine, C::LeftStickUp), Some(0xA0), "not in the cinematic camera");
+        if b.handbrake_vk != 0 {
+            assert_eq!(first(&drive, C::A), Some(b.handbrake_vk));
+            assert_ne!(first(&cine, C::A), Some(b.handbrake_vk));
+        }
     }
 
     #[test]
@@ -5267,6 +6159,22 @@ mod tests {
         assert_eq!(slot, None);
         let again = advance_drag(&mut slot, true, 0.0, 0.0, 400.0, false);
         assert_eq!(again, Some((0.0, 0.0)), "a new hold starts centered");
+    }
+
+    #[test]
+    fn with_both_drags_held_the_mouse_moves_only_the_one_pressed_last() {
+        let mut d = DragSticks::default();
+        let (left, right) = advance_drags(&mut d, true, false, 400.0, 0.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5) && right.is_none());
+        let (left, right) = advance_drags(&mut d, true, true, -400.0, 0.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5), "the left stick stays right");
+        assert!(right.is_some_and(|r| (r.0 + 1.0).abs() < 1e-5), "the right stick goes left");
+        let (left, right) = advance_drags(&mut d, true, true, 0.0, -400.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5));
+        assert!(right.is_some_and(|r| r.1 > 0.5), "the newest drag keeps the mouse");
+        let (left, right) = advance_drags(&mut d, true, false, 0.0, 400.0, 400.0, false);
+        assert!(right.is_none());
+        assert!(left.is_some_and(|l| l.1 < -0.5), "alone again, the left drag takes the mouse back");
     }
 
     #[test]
@@ -5444,6 +6352,7 @@ mod tests {
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            WHEEL_GAP.store(false, Ordering::Relaxed);
             saved
         }
     }
@@ -5693,6 +6602,10 @@ mod tests {
             0,
         ));
         assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        // Down and up both before a poll (a burst after a stall): that poll
+        // still sees the click, the next one does not.
+        assert_ne!(polled_mouse_buttons(true) & MB_LEFT, 0);
+        assert_eq!(polled_mouse_buttons(true) & MB_LEFT, 0);
         assert!(MockOsGuard::take_ops().is_empty());
 
         // (c) Background TITLE_HWND focus loss, deactivation, resize, or teardown must NOT
@@ -6288,10 +7201,75 @@ mod tests {
         assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'K')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'L')], 0, true), (0.0, 0.0));
+    }
+
+    #[test]
+    fn alt_system_chords_do_not_leak_into_buttons_or_stick_drag() {
+        let mut map = preset_entries(Profile::Classic);
+        map.insert("dpad_up".to_owned(), "F4".to_owned());
+        map.insert("right_stick_mouse".to_owned(), "ALT".to_owned());
+        map.insert("left_stick_drag".to_owned(), "ALT".to_owned());
+        map.insert("right_stick_drag".to_owned(), "ALT".to_owned());
+        let cfg = build_bindings(&map);
+
+        for (chord_vk, standalone_button) in [(0x0D, A), (0x09, LEFT_SHOULDER), (0x73, UP)] {
+            // Left/right Alt + Enter/Tab/F4 suppress both pad buttons and stick holds/drags.
+            for alt_vk in [0xA4, 0xA5] {
+                let chord = [ks(alt_vk), ks(chord_vk)];
+                assert_eq!(eval_buttons(&cfg, &chord, 0, false, false, true), 0);
+                assert_eq!(
+                    mouse_stick_holds(&cfg, &chord, 0, true, true, false),
+                    (false, false, false),
+                );
+            }
+            // Standalone Enter / Tab / F4 still emit their bound pad button.
+            assert_eq!(
+                eval_buttons(&cfg, &[ks(chord_vk)], 0, false, false, true),
+                standalone_button,
+            );
+        }
+
+        // Standalone Left/Right Alt activates right-stick mouse and stick drags normally.
+        for alt_vk in [0xA4, 0xA5] {
+            assert_eq!(
+                mouse_stick_holds(&cfg, &[ks(alt_vk)], 0, true, true, false),
+                (true, true, true),
+            );
+        }
+
+        // Non-Alt drag bindings (e.g. MOUSE4 / R) also yield while an Alt system chord is held.
+        let mut non_alt_drag = preset_entries(Profile::Classic);
+        non_alt_drag.insert("left_stick_drag".to_owned(), "MOUSE4".to_owned());
+        non_alt_drag.insert("right_stick_drag".to_owned(), "R".to_owned());
+        let cfg_non_alt = build_bindings(&non_alt_drag);
+        assert_eq!(
+            mouse_stick_holds(&cfg_non_alt, &[ks(b'R')], MB_X1, true, true, false),
+            (false, true, true),
+        );
+        for chord_vk in [0x0D, 0x09, 0x73] {
+            assert_eq!(
+                mouse_stick_holds(&cfg_non_alt, &[ks(0xA4), ks(chord_vk), ks(b'R')], MB_X1, true, true, false),
+                (false, false, false),
+            );
+        }
+    }
+
+    #[test]
+    fn discard_motion_clears_drag_state_and_right_stick_mouse_flag() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        RIGHT_STICK_MOUSE_ACTIVE.store(true, Ordering::Relaxed);
+        *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks {
+            left: Some((0.5, -0.5)),
+            right: Some((-0.8, 0.4)),
+            right_newest: false,
+        };
+        discard_motion();
+        assert!(!RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed));
+        assert_eq!(*DRAG.lock().unwrap_or_else(|e| e.into_inner()), DragSticks::default());
     }
 }

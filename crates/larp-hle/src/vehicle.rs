@@ -83,6 +83,21 @@ const PED_IN_VEHICLE_BIT: u32 = 0x20;
 /// The ped pool, and the entity pools' ped entry.
 const PED_POOL: usize = 0x0abb_6918;
 const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
+/// The vehicles' component table (as `0x14515d910` reads it for
+/// `IS_VEHICLE_ON_ALL_WHEELS`, `0x144a8a420`): stride (u32), map (*u16), pools;
+/// the wheels component's slot.
+const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
+const VEH_COMP_MAP: usize = 0x0abb_dff0;
+const VEH_COMP_POOLS: usize = 0x0abb_e000;
+const VEH_COMP_WHEELS: usize = 0x32;
+/// The wheels component: the count (i32) at `+0x94`, the wheels (*[*wheel]) at
+/// `+0x98`; a wheel touches something while its contact (u32 `+0xa0`, or the
+/// second one at `+0x220`) is not 0 (`0x14519bff0`, `0x144fbcfc0` with no
+/// filter).
+const WHEELS_COUNT_OFF: u64 = 0x94;
+const WHEELS_LIST_OFF: u64 = 0x98;
+const WHEEL_CONTACT_OFF: u64 = 0xa0;
+const WHEEL_CONTACT2_OFF: u64 = 0x220;
 /// The per-entity-type component registry; `+0x77` the seat component's slot.
 const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
@@ -92,7 +107,10 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
+/// What `controls.ini` / the menu ask for now (live).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+/// The image is build 1.0.2.1 and its base is known: the seat can be read.
+static BUILD_OK: AtomicBool = AtomicBool::new(false);
 static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -189,7 +207,12 @@ fn ptr_ok_u16(at: u64) -> bool {
 
 /// Keyboard driving is on (and the build known).
 pub fn keyboard_driving() -> bool {
-    KEYBOARD_DRIVING.load(Ordering::Relaxed)
+    BUILD_OK.load(Ordering::Acquire) && KEYBOARD_DRIVING.load(Ordering::Relaxed)
+}
+
+/// Turns keyboard driving on or off live (`F10 -> Controls`); it works once the build is known.
+pub fn set_keyboard_driving(on: bool) {
+    KEYBOARD_DRIVING.store(on, Ordering::Relaxed);
 }
 
 /// Turns on what `controls.ini` / the environment ask for, if the image is
@@ -203,21 +226,20 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
-    let menu_tabs = mouse::menu_tabs_wanted();
-    let parachute = mouse::parachute_keys_wanted();
-    if !driving && !hook_auto_center && !weapon_read && !flight_keys && !menu_tabs && !parachute {
-        return;
-    }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
-        );
+        if driving || hook_auto_center || weapon_read || flight_keys {
+            tracing::warn!(
+                "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
+            );
+        }
         return;
     }
+    // (Always for this build, so that keyboard driving can be turned on from the menu while
+    // playing: the seat is read only where a feature that needs it is on.)
     BASE.store(base, Ordering::Release);
+    BUILD_OK.store(true, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
-        KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
         tracing::info!(
             "vehicle controls: keyboard driving on (W / S are gas / brake at the wheel)"
         );
@@ -888,6 +910,103 @@ pub fn equipped_weapon_hash() -> Option<u32> {
     unsafe { equipped_weapon_hash_in(base) }
 }
 
+/// How many of the wheels in the wheels component at `comp` touch something
+/// (`None`: no wheels component, or an implausible one).
+///
+/// # Safety
+/// `comp` may be any value; every pointer is checked before it is read.
+unsafe fn wheels_touching(comp: u64) -> Option<u32> {
+    if !ptr_ok(comp) {
+        return None;
+    }
+    // SAFETY: pointer-checked reads of the wheels component and its wheels.
+    unsafe {
+        let count = ((comp + WHEELS_COUNT_OFF) as *const i32).read_unaligned();
+        let list = ((comp + WHEELS_LIST_OFF) as *const u64).read_unaligned();
+        if !(1..=32).contains(&count) || !ptr_ok(list) {
+            return None;
+        }
+        let mut touching = 0;
+        for i in 0..count as u64 {
+            let wheel = ((list + i * 8) as *const u64).read_unaligned();
+            if !ptr_ok(wheel) {
+                return None;
+            }
+            let first = ((wheel + WHEEL_CONTACT_OFF) as *const u32).read_unaligned();
+            let second = ((wheel + WHEEL_CONTACT2_OFF) as *const u32).read_unaligned();
+            if first != 0 || second != 0 {
+                touching += 1;
+            }
+        }
+        Some(touching)
+    }
+}
+
+/// The wheels component of the vehicle with handle `veh_handle`.
+///
+/// # Safety
+/// `base` is the 1.0.2.1 image.
+unsafe fn veh_wheels_comp(base: usize, veh_handle: u32) -> Option<u64> {
+    if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+        return None;
+    }
+    // SAFETY: `.data` globals of the image.
+    unsafe {
+        let stride = ((base + VEH_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + VEH_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + VEH_COMP_POOLS) as *const u64).read_unaligned();
+        ecs_slot_ptr(
+            (veh_handle & INVALID_HANDLE_IDX) as usize,
+            stride,
+            map,
+            pools,
+            VEH_COMP_WHEELS,
+        )
+    }
+}
+
+/// Whether the aircraft the local player flies is on the ground: `Some(true)`
+/// while one of its wheels touches something, `Some(false)` with none touching
+/// (in the air; a helicopter on skids reads so too), `None` when not flying or
+/// not known. The pilot's yaw keys steer the stick only on the ground
+/// (`flight_yaw_steers`): the title turns an aircraft on the ground with the
+/// stick's sideways axis, and rolls it with that axis in the air.
+pub fn aircraft_on_ground() -> Option<bool> {
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: the 1.0.2.1 image's local player, its vehicle and that
+    // vehicle's wheels, each pointer checked before it is read through.
+    let on_ground = unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let veh = vehicle_ped_is_in(base, player, handle)?;
+        if !is_aircraft(veh) {
+            return None;
+        }
+        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+        match veh_wheels_comp(base, veh_handle) {
+            Some(comp) => wheels_touching(comp).map(|n| n > 0),
+            // An aircraft with no wheels component (skids): never steered by the stick.
+            None => Some(false),
+        }
+    };
+    let code = match on_ground {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    if LAST.swap(code, Ordering::Relaxed) != code {
+        tracing::info!(?on_ground, "vehicle controls: aircraft on the ground (yaw keys steer the stick only there)");
+    }
+    on_ground
+}
+
 /// Returns `Some(true)` when the local player is unarmed (`WEAPON_UNARMED`),
 /// `Some(false)` when holding a weapon, or `None` when unknown / out of play.
 pub fn is_unarmed() -> Option<bool> {
@@ -916,6 +1035,33 @@ mod tests {
     fn put<T: Copy>(buf: &mut [u64], at: usize, value: T) {
         // SAFETY: the test's own buffer, `at` inside it.
         unsafe { (buf.as_mut_ptr().cast::<u8>().add(at) as *mut T).write_unaligned(value) };
+    }
+
+    #[test]
+    fn an_aircraft_is_on_the_ground_while_a_wheel_touches() {
+        let mut wheels: Vec<Vec<u64>> = (0..3).map(|_| arena(0x300)).collect();
+        let mut list = arena(3 * 8);
+        for (i, w) in wheels.iter().enumerate() {
+            put(&mut list, i * 8, w.as_ptr() as u64);
+        }
+        let mut comp = arena(0x100);
+        put(&mut comp, 0x94, 3_i32);
+        put(&mut comp, 0x98, list.as_ptr() as u64);
+        let at = comp.as_ptr() as u64;
+        // SAFETY: the test's own buffers, laid out as the title's.
+        unsafe {
+            assert_eq!(wheels_touching(at), Some(0), "in the air");
+            put(&mut wheels[1], 0xa0, 7_u32);
+            assert_eq!(wheels_touching(at), Some(1), "one wheel down");
+            put(&mut wheels[1], 0xa0, 0_u32);
+            put(&mut wheels[2], 0x220, 1_u32);
+            assert_eq!(wheels_touching(at), Some(1), "the second contact counts too");
+            put(&mut comp, 0x94, 0_i32);
+            assert_eq!(wheels_touching(at), None, "no wheels: not known");
+            put(&mut comp, 0x94, 99_i32);
+            assert_eq!(wheels_touching(at), None, "implausible");
+            assert_eq!(wheels_touching(0), None);
+        }
     }
 
     #[test]
@@ -981,6 +1127,24 @@ mod tests {
 
     fn write_u32(buf: &mut [u8], off: usize, val: u32) {
         buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    /// Keyboard driving follows the menu at once, and only on the supported build.
+    #[test]
+    fn keyboard_driving_follows_the_setting_live() {
+        let was = (
+            BUILD_OK.load(Ordering::Relaxed),
+            KEYBOARD_DRIVING.load(Ordering::Relaxed),
+        );
+        BUILD_OK.store(false, Ordering::Release);
+        set_keyboard_driving(true);
+        assert!(!keyboard_driving());
+        BUILD_OK.store(true, Ordering::Release);
+        assert!(keyboard_driving());
+        set_keyboard_driving(false);
+        assert!(!keyboard_driving());
+        BUILD_OK.store(was.0, Ordering::Release);
+        KEYBOARD_DRIVING.store(was.1, Ordering::Relaxed);
     }
 
     #[test]
