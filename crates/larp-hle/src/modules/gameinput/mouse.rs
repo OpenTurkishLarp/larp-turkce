@@ -4330,12 +4330,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // still read the driver's), and the menu tab keys page tabs.
     crate::mousehook::log_ui_changes();
     let other_menu = map_open || crate::vehicle::menu_up();
-    // Asked each poll, even on the map: it notes what leaves a held item's screen.
-    let hud_menu = crate::mousehook::is_menu_shown(other_menu);
+    // Asked each poll, even on the map: it notes when a shop's screen goes.
+    let hud_menu = crate::mousehook::is_menu_shown();
     let menu_shown = other_menu || hud_menu;
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot
+    let sitting = if !force_on_foot
         && !menu_shown
         && (crate::vehicle::keyboard_driving() || cfg.flight.any())
     {
@@ -4343,13 +4343,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
+    // The seat's keys only while the title runs that seat's own controls (its
+    // gas, pedals, throttle): the hospital wheelchair's driver gets the on-foot
+    // keys, as the title reads the triggers there for the guns.
+    let seat = crate::vehicle::keys_seat(sitting);
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
     let cycling = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Cyclist;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     // Skydiving or under a parachute (on foot, the parachute keys bound).
     let parachuting = !menu_shown
         && !force_on_foot
-        && seat == crate::vehicle::Seat::None
+        && sitting == crate::vehicle::Seat::None
         && cfg.parachute_keys()
         && crate::vehicle::parachuting();
     static WAS_PARACHUTING: AtomicBool = AtomicBool::new(false);
@@ -4550,26 +4554,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
-    }
-
-    // A held item's screen (a book held up) is put away with its back key
-    // (B, Backspace): let go, the keys are the player's again.
-    static WAS_BACK: AtomicBool = AtomicBool::new(false);
-    let back = in_menu && buttons & B != 0;
-    if WAS_BACK.swap(back, Ordering::Relaxed) && !back {
-        crate::promptsremap::held_screen_left();
-    }
-    // Walking (the move keys held over half a second) in a menu's keys: no held
-    // item is up any more (put away some other way); the keys go back to the player.
-    static WALK_SINCE_MS: AtomicU64 = AtomicU64::new(0);
-    let walking = in_menu && left_x.hypot(left_y) > 0.5;
-    let now_ms = crate::mousehook::now_ms();
-    if !walking {
-        WALK_SINCE_MS.store(0, Ordering::Relaxed);
-    } else if WALK_SINCE_MS.load(Ordering::Relaxed) == 0 {
-        WALK_SINCE_MS.store(now_ms, Ordering::Relaxed);
-    } else if now_ms.saturating_sub(WALK_SINCE_MS.load(Ordering::Relaxed)) > 500 {
-        crate::promptsremap::held_screen_left();
     }
 
     PadState {
@@ -5953,6 +5937,28 @@ mod tests {
         assert_eq!(first(&play, C::A), Some(0xA0));
         assert_eq!(first(&play, C::RightShoulder), Some(b'Q'));
         assert_eq!(first(&play, C::Right), Some(b'E'));
+    }
+
+    /// 11 December, "Discharge Time": the player drives the hospital wheelchair
+    /// (a car's type) and the title reads no gas there (`vehicle::keys_seat` gives
+    /// the on-foot keys), but the guns on the triggers (`VEH_PASSENGER_AIM` /
+    /// `_ATTACK`, LT / RT) and its own push. At the wheel's keys the left button
+    /// pressed RB and the right one nothing: the mouse did not shoot.
+    #[test]
+    fn in_a_seat_without_its_own_controls_the_mouse_shoots_on_the_triggers() {
+        use larp_core::pad::PadControl as C;
+        let b = build_bindings(&parse_ini_text(GTAV_LIKE));
+        let foot = Reading::seated(Mode::Foot);
+        let rest = pad_down(&b, &foot, &[]);
+        assert!(presses(&pad_down(&b, &foot, &[0x01]), &rest, C::RightTrigger), "LMB fires (RT)");
+        assert!(presses(&pad_down(&b, &foot, &[0x02]), &rest, C::LeftTrigger), "RMB aims (LT)");
+        assert!(pad_down(&b, &foot, &[b'W']).left_y > 0.5, "W rolls it on (the left stick)");
+        // What the wheel's keys did there: LMB is RB, RMB no trigger, W the gas.
+        let wheel = Reading::seated(Mode::Driver);
+        let rest = pad_down(&b, &wheel, &[]);
+        assert!(!presses(&pad_down(&b, &wheel, &[0x01]), &rest, C::RightTrigger));
+        assert!(!presses(&pad_down(&b, &wheel, &[0x02]), &rest, C::LeftTrigger));
+        assert!(presses(&pad_down(&b, &wheel, &[b'W']), &rest, C::RightTrigger));
     }
 
     /// 10 December: at the wheel with the item wheel (Tab) held, the horn,

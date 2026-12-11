@@ -323,11 +323,17 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// categories, a wardrobe, a clothes shop) is, while in a gun shop
 /// `shop_menu` comes and goes as the player walks along its walls ("E:
 /// assault rifles", a world prompt), and the keys there are the player's.
-/// Without the prompts hooked, `shop_menu` counts as before. And a held
-/// item's screen (`crate::promptsremap::held_screen`: a book or a photo held
-/// up, menu prompts with no HUD component); `other_menu`: the map or another
-/// menu of the caller's is up, which leaves such a screen.
-pub fn is_menu_shown(other_menu: bool) -> bool {
+/// Without the prompts hooked, `shop_menu` counts as before.
+///
+/// Only the title's own menus count, never a screen told by the prompts
+/// drawn: an item held up (a book, a photo) draws menu prompts with no HUD
+/// component, and so does a fight (11 December, "Discharge Time": firing from
+/// the wheelchair drew `GAME_MENU_ACCEPT` / `_EXTRA_OPTION` together, the
+/// keys went to the menu's and the mouse no longer fired). There the keys are
+/// the player's (a book's pages turn with the player's keys, 8 December), and
+/// its prompts name the keys that press their buttons as the keys are read
+/// now (`crate::promptsremap`), so nothing is guessed from the prompts.
+pub fn is_menu_shown() -> bool {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
         return false;
@@ -342,12 +348,7 @@ pub fn is_menu_shown(other_menu: bool) -> bool {
             let shop = hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
             // Asked each poll, shown or not: it notes when `shop_menu` goes.
             let screen = crate::promptsremap::shop_screen(shop, paused).unwrap_or(shop);
-            // The map and the pause menu pause the title (`sys_pause`, `user_pause`).
-            let title_paused =
-                *((base + SYS_PAUSE) as *const u8) != 0 || *((base + USER_PAUSE) as *const u8) != 0;
-            let held = crate::promptsremap::held_screen(paused || shop || other_menu || title_paused)
-                .unwrap_or(false);
-            paused || screen || held
+            paused || screen
         })
     }
 }

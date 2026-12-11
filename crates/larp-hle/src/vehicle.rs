@@ -455,6 +455,273 @@ pub fn seat() -> Seat {
     seat
 }
 
+/// The player's control (`0x14ab778d0`, as `crate::puzzle` reads it) and the
+/// title's input table (`.rdata`: each input's joaat name hash, in input order).
+const PAD_ONE: usize = 0x0ab7_78d0;
+const INPUT_TABLE: usize = 0x0619_1240;
+/// An input's action record (the control's, 0x160 bytes; its state at `+0xd0`,
+/// as `crate::puzzle::action_state` gives it): its mappings' count (u32
+/// `+0x04`) and list (`+0x08`, a pointer each), its name hash (u32 `+0x128`,
+/// the input table's). A mapping is live while its byte `+0x41` is 1: the title
+/// turns on the mappings of the inputs the player's state reads (on foot, at a
+/// car's wheel, as a passenger, in the hospital wheelchair, ...). Layout as in
+/// truekeys (github.com/FiveNine/truekeys, `docs/research/native-input-notes.md`,
+/// `action_active`).
+const ACTION_STATE_OFF: usize = 0xd0;
+const ACTION_MAPPING_COUNT_OFF: usize = 0x04;
+const ACTION_MAPPINGS_OFF: usize = 0x08;
+const ACTION_NAME_HASH_OFF: usize = 0x128;
+const MAPPING_LIVE_OFF: usize = 0x41;
+/// More mappings than this: not an action record.
+const MOST_MAPPINGS: u32 = 16;
+
+/// Each seat's own inputs (numbers in the title's input table): the seat's keys
+/// stand while the title reads one of them. At the wheel the gas and brake of a
+/// car, boat (and rowing boat), submarine: not the hospital wheelchair's, which
+/// is a car to the vehicle's type (0) but has inputs of its own (its push and
+/// handbrake, `VEH_WHEELCHAIR_ACCELERATE` / `_HANDBRAKE` 0x12e / 0x12f; the
+/// mission reads the left stick, and the guns as a passenger's,
+/// `VEH_PASSENGER_AIM` / `_ATTACK`, on the triggers).
+const DRIVER_INPUTS: [usize; 9] = [
+    0x0a5, // VEH_ACCELERATE
+    0x0a6, // VEH_BRAKE
+    0x0f9, // VEH_SUB_THROTTLE_UP
+    0x0fa, // VEH_SUB_THROTTLE_DOWN
+    0x115, // VEH_BOAT_ACCELERATE
+    0x116, // VEH_OAR_DRIVEN_BOAT_ACCELERATE
+    0x118, // VEH_BOAT_BRAKE
+    0x125, // VEH_CAR_ACCELERATE
+    0x126, // VEH_CAR_BRAKE
+];
+/// A bicycle's pedals and brakes.
+const CYCLIST_INPUTS: [usize; 5] = [
+    0x0ff, // VEH_PUSHBIKE_PEDAL
+    0x100, // VEH_PUSHBIKE_PEDAL_ALT
+    0x101, // VEH_PUSHBIKE_SPRINT
+    0x103, // VEH_PUSHBIKE_FRONT_BRAKE
+    0x104, // VEH_PUSHBIKE_REAR_BRAKE
+];
+/// An aircraft's throttle, rudder, pitch and roll.
+const PILOT_INPUTS: [usize; 12] = [
+    0x0b2, // VEH_FLY_THROTTLE_UP
+    0x0b3, // VEH_FLY_THROTTLE_DOWN
+    0x0b4, // VEH_PLANE_THROTTLE_UP
+    0x0b5, // VEH_PLANE_THROTTLE_DOWN
+    0x0b6, // VEH_FLY_YAW_LEFT
+    0x0b7, // VEH_FLY_YAW_RIGHT
+    0x0b8, // VEH_PLANE_YAW_LEFT
+    0x0b9, // VEH_PLANE_YAW_RIGHT
+    0x0da, // VEH_FLY_ROLL_LR
+    0x0dd, // VEH_PLANE_ROLL_LR
+    0x0e0, // VEH_FLY_PITCH_UD
+    0x0e3, // VEH_PLANE_PITCH_UD
+];
+
+fn seat_inputs(seat: Seat) -> &'static [usize] {
+    match seat {
+        Seat::Driver => &DRIVER_INPUTS,
+        Seat::Cyclist => &CYCLIST_INPUTS,
+        Seat::AircraftPilot => &PILOT_INPUTS,
+        Seat::None | Seat::Passenger => &[],
+    }
+}
+
+/// Whether input `id` is live in the control at `pad` (`table` the input
+/// table): `None` when its record cannot be read as one (not bound in the
+/// control's scheme, its name hash not the input's).
+///
+/// # Safety
+/// `pad` and `table` are the title's control and input table (or memory laid
+/// out like them); the pointers in them are checked before they are read
+/// through.
+unsafe fn input_live_at(pad: usize, table: usize, id: usize) -> Option<bool> {
+    // SAFETY: the caller's control; the action record and its mappings are
+    // pointer-checked before each read through them.
+    unsafe {
+        let state = crate::puzzle::action_state(pad, id)?;
+        let action = (state - ACTION_STATE_OFF) as u64;
+        if !ptr_ok(action) {
+            return None;
+        }
+        let hash = ((action + ACTION_NAME_HASH_OFF as u64) as *const u32).read_unaligned();
+        let want = ((table + 4 * id) as *const u32).read_unaligned();
+        if hash != want {
+            static TOLD: AtomicBool = AtomicBool::new(false);
+            if !TOLD.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    id = format_args!("{id:#x}"),
+                    hash = format_args!("{hash:#010x}"),
+                    want = format_args!("{want:#010x}"),
+                    "vehicle controls: an input's record is not the input's (its name hash); the seats' keys stand as before"
+                );
+            }
+            return None;
+        }
+        let count = ((action + ACTION_MAPPING_COUNT_OFF as u64) as *const u32).read_unaligned();
+        if count == 0 {
+            return Some(false);
+        }
+        let list = ((action + ACTION_MAPPINGS_OFF as u64) as *const u64).read_unaligned();
+        if count > MOST_MAPPINGS || !ptr_ok(list) {
+            return None;
+        }
+        let live = (0..u64::from(count)).any(|i| {
+            let mapping = ((list + 8 * i) as *const u64).read_unaligned();
+            ptr_ok(mapping) && ((mapping + MAPPING_LIVE_OFF as u64) as *const u8).read() == 1
+        });
+        Some(live)
+    }
+}
+
+/// A mapping's source list (`+0x10`): count (u32 `+0x04`), entries (`+0x08`),
+/// 12 bytes each, the source first (truekeys' notes: `{source, second source
+/// (0xf000 none), mode}`; a pad's in `0x30xx`, LB `0x3008`).
+const MAPPING_SOURCES_OFF: u64 = 0x10;
+const SOURCE_ENTRY: u64 = 12;
+
+/// Input `id`'s mappings in the control at `pad`: each one's live byte and
+/// its sources (first sources only), for the log.
+///
+/// # Safety
+/// As [`input_live_at`].
+unsafe fn input_sources_at(pad: usize, table: usize, id: usize) -> Option<Vec<(bool, Vec<u32>)>> {
+    // SAFETY: as `input_live_at`: every pointer checked before a read through it.
+    unsafe {
+        input_live_at(pad, table, id)?;
+        let action = (crate::puzzle::action_state(pad, id)? - ACTION_STATE_OFF) as u64;
+        let count = ((action + ACTION_MAPPING_COUNT_OFF as u64) as *const u32).read_unaligned();
+        let list = ((action + ACTION_MAPPINGS_OFF as u64) as *const u64).read_unaligned();
+        if count == 0 || count > MOST_MAPPINGS || !ptr_ok(list) {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::new();
+        for i in 0..u64::from(count) {
+            let mapping = ((list + 8 * i) as *const u64).read_unaligned();
+            if !ptr_ok(mapping) {
+                continue;
+            }
+            let live = ((mapping + MAPPING_LIVE_OFF as u64) as *const u8).read() == 1;
+            let set = ((mapping + MAPPING_SOURCES_OFF) as *const u64).read_unaligned();
+            let mut sources = Vec::new();
+            if ptr_ok(set) {
+                let n = ((set + 4) as *const u32).read_unaligned();
+                let entries = ((set + 8) as *const u64).read_unaligned();
+                if n <= MOST_MAPPINGS && ptr_ok(entries) {
+                    for e in 0..u64::from(n) {
+                        sources.push(((entries + SOURCE_ENTRY * e) as *const u32).read_unaligned());
+                    }
+                }
+            }
+            out.push((live, sources));
+        }
+        Some(out)
+    }
+}
+
+/// The inputs whose mappings the seat log names: the guns on foot, at the
+/// wheel, as a passenger, a car's gas and brake, the wheelchair's push and
+/// handbrake, jump (A) and sprint as known buttons beside them.
+const LOGGED_INPUTS: [(usize, &str); 15] = [
+    (0x030, "SPRINT"),
+    (0x031, "JUMP"),
+    (0x033, "ATTACK"),
+    (0x034, "AIM"),
+    (0x0a2, "VEH_AIM"),
+    (0x0a3, "VEH_ATTACK"),
+    (0x0a5, "VEH_ACCELERATE"),
+    (0x0a6, "VEH_BRAKE"),
+    (0x0aa, "VEH_HANDBRAKE"),
+    (0x0ba, "VEH_PASSENGER_AIM"),
+    (0x0bb, "VEH_PASSENGER_ATTACK"),
+    (0x127, "VEH_CAR_AIM"),
+    (0x128, "VEH_CAR_ATTACK"),
+    (0x12e, "VEH_WHEELCHAIR_ACCELERATE"),
+    (0x12f, "VEH_WHEELCHAIR_HANDBRAKE"),
+];
+
+/// The mappings of [`LOGGED_INPUTS`] as one line: `NAME live[sources] off[sources]`.
+fn logged_mappings(base: usize) -> String {
+    let mut line = String::new();
+    for &(id, name) in &LOGGED_INPUTS {
+        // SAFETY: the 1.0.2.1 image's control and input table.
+        let maps = unsafe { input_sources_at(base + PAD_ONE, base + INPUT_TABLE, id) };
+        line.push_str(name);
+        match maps {
+            None => line.push_str(" ?"),
+            Some(maps) => {
+                for (live, sources) in maps {
+                    line.push_str(if live { " live[" } else { " off[" });
+                    let s: Vec<String> = sources.iter().map(|s| format!("{s:#x}")).collect();
+                    line.push_str(&s.join(","));
+                    line.push(']');
+                }
+            }
+        }
+        line.push_str("; ");
+    }
+    line
+}
+
+/// One live: live. Else not live if any was read, unknown if none was.
+fn any_live(reads: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut read = false;
+    for live in reads {
+        match live {
+            Some(true) => return Some(true),
+            Some(false) => read = true,
+            None => {}
+        }
+    }
+    read.then_some(false)
+}
+
+/// Whether the title runs `seat`'s own controls now: one of its inputs
+/// ([`DRIVER_INPUTS`], [`CYCLIST_INPUTS`], [`PILOT_INPUTS`]) live. `Some(false)`
+/// in a seat the title drives some other way (the hospital wheelchair); `None`
+/// on foot, as a passenger, or when it cannot be read.
+pub fn seat_controls_live(seat: Seat) -> Option<bool> {
+    let inputs = seat_inputs(seat);
+    let base = BASE.load(Ordering::Acquire);
+    if inputs.is_empty() || base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: the 1.0.2.1 image's control and input table (`.data`, `.rdata`).
+    any_live(inputs.iter().map(|&id| unsafe { input_live_at(base + PAD_ONE, base + INPUT_TABLE, id) }))
+}
+
+/// The seat whose keys apply, given whether the title runs its controls
+/// (`live`): `seat` while they run or cannot be read, `Seat::None` (the on-foot
+/// keys) the moment they do not. No timer: while the title reads none of the
+/// seat's inputs a key sent as one of them would do nothing.
+fn keys_seat_of(seat: Seat, live: Option<bool>) -> Seat {
+    if live == Some(false) { Seat::None } else { seat }
+}
+
+/// The seat whose keys the mouse & keyboard layer reads (`seat` as [`seat`]
+/// gave it): the seat while the title runs that seat's own controls, else the
+/// on-foot keys. The title, not the vehicle's type, says how a seat is driven:
+/// in the hospital wheelchair (a car's type) the player is its driver, but the
+/// title reads no gas or brake there: the wheelchair's own push, the left stick
+/// and a passenger's guns (the triggers), which the on-foot keys press.
+pub fn keys_seat(seat: Seat) -> Seat {
+    static LAST: AtomicU8 = AtomicU8::new(0xff);
+    let live = seat_controls_live(seat);
+    let keys = keys_seat_of(seat, live);
+    let code = (seat as u8) << 4 | keys as u8;
+    if LAST.swap(code, Ordering::Relaxed) != code {
+        let base = BASE.load(Ordering::Acquire);
+        let mappings = if base != 0 && in_play(base) { logged_mappings(base) } else { String::new() };
+        tracing::info!(
+            ?seat,
+            ?live,
+            keys = ?keys,
+            %mappings,
+            "vehicle controls: the seat's keys while the title runs its own controls (gas, pedals, throttle), else the on-foot keys; each input's mappings, live or off, with their sources"
+        );
+    }
+    keys
+}
+
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
     if !ptr_ok(dir) {
         return false;
@@ -1035,6 +1302,109 @@ mod tests {
     fn put<T: Copy>(buf: &mut [u64], at: usize, value: T) {
         // SAFETY: the test's own buffer, `at` inside it.
         unsafe { (buf.as_mut_ptr().cast::<u8>().add(at) as *mut T).write_unaligned(value) };
+    }
+
+    /// A control laid out as the title's (`crate::puzzle::action_state`): input
+    /// `id` bound to action record 3, its name hash `hash` (the table's is
+    /// `0x5b9f_d4e2`, `VEH_ACCELERATE`), its mappings' live bytes `live`.
+    struct Control {
+        pad: Vec<u64>,
+        table: Vec<u64>,
+        _actions: Vec<u64>,
+        _list: Vec<u64>,
+        _mappings: Vec<Vec<u64>>,
+    }
+
+    fn control(id: usize, hash: u32, live: &[u8]) -> Control {
+        let mut mappings: Vec<Vec<u64>> = live.iter().map(|_| arena(0x60)).collect();
+        for (m, &l) in mappings.iter_mut().zip(live) {
+            put(m, MAPPING_LIVE_OFF, l);
+        }
+        let mut list = arena(8 * live.len().max(1));
+        for (i, m) in mappings.iter().enumerate() {
+            put(&mut list, 8 * i, m.as_ptr() as u64);
+        }
+        let mut actions = arena(4 * 0x160);
+        let record = 3 * 0x160;
+        put(&mut actions, record + ACTION_MAPPING_COUNT_OFF, live.len() as u32);
+        put(&mut actions, record + ACTION_MAPPINGS_OFF, list.as_ptr() as u64);
+        put(&mut actions, record + ACTION_NAME_HASH_OFF, hash);
+        let mut pad = arena(0x2a50 + 4 * 0x35a + 16);
+        put(&mut pad, 0x308, actions.as_ptr() as u64);
+        put(&mut pad, 0x2a45, 2u8);
+        put(&mut pad, 0x2a50 + 4 * id, 3u16);
+        put(&mut pad, 0x2a50 + 4 * id + 2, 2u8);
+        let mut table = arena(4 * (id + 1));
+        put(&mut table, 4 * id, 0x5b9f_d4e2u32);
+        Control { pad, table, _actions: actions, _list: list, _mappings: mappings }
+    }
+
+    fn live_of(c: &Control, id: usize) -> Option<bool> {
+        // SAFETY: the test's own buffers, laid out as the title's.
+        unsafe { input_live_at(c.pad.as_ptr() as usize, c.table.as_ptr() as usize, id) }
+    }
+
+    #[test]
+    fn an_input_is_live_while_one_of_its_mappings_is() {
+        let id = 0x0a5;
+        assert_eq!(live_of(&control(id, 0x5b9f_d4e2, &[0, 1]), id), Some(true));
+        assert_eq!(live_of(&control(id, 0x5b9f_d4e2, &[0, 0]), id), Some(false));
+        assert_eq!(live_of(&control(id, 0x5b9f_d4e2, &[]), id), Some(false), "no mapping: not read");
+        // A record that is not the input's, or no binding: unknown.
+        assert_eq!(live_of(&control(id, 0x1234_5678, &[1]), id), None);
+        assert_eq!(live_of(&control(id, 0x5b9f_d4e2, &[1]), 0x0a6), None);
+    }
+
+    #[test]
+    fn an_inputs_mappings_name_their_sources() {
+        let id = 0x0a5;
+        let mut c = control(id, 0x5b9f_d4e2, &[1, 0]);
+        let mut entries = arena(2 * 12);
+        put(&mut entries, 0, 0x300cu32);
+        put(&mut entries, 4, 0xf000u32);
+        put(&mut entries, 12, 0x3009u32);
+        let mut set = arena(16);
+        put(&mut set, 4, 2u32);
+        put(&mut set, 8, entries.as_ptr() as u64);
+        put(&mut c._mappings[0], MAPPING_SOURCES_OFF as usize, set.as_ptr() as u64);
+        // SAFETY: the test's own buffers, laid out as the title's.
+        let maps = unsafe { input_sources_at(c.pad.as_ptr() as usize, c.table.as_ptr() as usize, id) };
+        assert_eq!(maps, Some(vec![(true, vec![0x300c, 0x3009]), (false, Vec::new())]));
+        // SAFETY: as above.
+        assert_eq!(unsafe { input_sources_at(c.pad.as_ptr() as usize, c.table.as_ptr() as usize, 0x0a6) }, None);
+    }
+
+    #[test]
+    fn a_seat_runs_its_controls_while_one_of_its_inputs_is_live() {
+        assert_eq!(any_live([None, Some(false), Some(true)]), Some(true));
+        assert_eq!(any_live([None, Some(false), Some(false)]), Some(false));
+        assert_eq!(any_live([None, None]), None, "nothing read: unknown");
+        assert_eq!(any_live(std::iter::empty()), None);
+    }
+
+    /// The hospital wheelchair's own inputs (its push, its handbrake) and a
+    /// passenger's guns are no seat's: a seat that reads only them is driven
+    /// with the on-foot keys.
+    #[test]
+    fn the_wheelchairs_and_a_passengers_inputs_are_no_seats_own() {
+        for seat in [Seat::Driver, Seat::Cyclist, Seat::AircraftPilot] {
+            for id in [0x12e, 0x12f, 0x0ba, 0x0bb, 0x033, 0x034] {
+                assert!(!seat_inputs(seat).contains(&id), "{seat:?} {id:#x}");
+            }
+        }
+        assert!(seat_inputs(Seat::Passenger).is_empty());
+        assert!(seat_inputs(Seat::None).is_empty());
+    }
+
+    #[test]
+    fn a_seat_gives_way_to_the_on_foot_keys_the_moment_its_controls_stop() {
+        assert_eq!(keys_seat_of(Seat::Driver, Some(true)), Seat::Driver);
+        assert_eq!(keys_seat_of(Seat::Driver, Some(false)), Seat::None);
+        assert_eq!(keys_seat_of(Seat::Cyclist, Some(false)), Seat::None);
+        assert_eq!(keys_seat_of(Seat::AircraftPilot, Some(false)), Seat::None);
+        // Unread: the seat's keys, as before.
+        assert_eq!(keys_seat_of(Seat::Cyclist, None), Seat::Cyclist);
+        assert_eq!(keys_seat_of(Seat::None, None), Seat::None);
     }
 
     #[test]

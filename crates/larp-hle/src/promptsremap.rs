@@ -146,24 +146,6 @@ static LOCKON_PROMPT_US: AtomicU64 = AtomicU64::new(0);
 static LOCKON_PROMPT_INPUT: AtomicU32 = AtomicU32::new(0);
 /// When `shop_menu` was last seen hidden with no pause menu over it.
 static SHOP_HIDDEN_US: AtomicU64 = AtomicU64::new(0);
-/// The menu screen's prompts drawn together lately: when the run began, and
-/// which of [`MENU_SCREEN_INPUTS`] (bit `number - 376`).
-static BURST: Mutex<(u64, u128)> = Mutex::new((0, 0));
-/// When a held item's screen opened (a run of [`HELD_OPENING_INPUTS`] menu prompts),
-/// when it was left (its back key let go, a menu of the HUD), and when a
-/// prompt of the player's (not a hint) was last drawn.
-static HELD_OPEN_US: AtomicU64 = AtomicU64::new(0);
-static HELD_LEFT_US: AtomicU64 = AtomicU64::new(0);
-static PLAYER_PROMPT_US: AtomicU64 = AtomicU64::new(0);
-/// Prompts drawn this close together belong to one screen's opening.
-const BURST_US: u64 = 150_000;
-/// A screen of menu prompts opens with this many of them at once (a book held
-/// up: open, show text, turn, put back); a hint has one.
-const HELD_OPENING_INPUTS: u32 = 3;
-/// A held item put away draws its prompts once more as it goes (0.64 s after
-/// Backspace was let go, a book, 8 December): no opening for this long after.
-const HELD_REOPEN_US: u64 = 1_500_000;
-
 fn clock() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
@@ -180,80 +162,10 @@ fn prompt_drawn(name: &[u8]) {
     if MENU_SCREEN_INPUTS.contains(&number) {
         MENU_PROMPT_US.store(now, Ordering::Relaxed);
         MENU_PROMPT_INPUT.store(u32::from(number), Ordering::Relaxed);
-        let mut burst = BURST.lock().unwrap_or_else(|e| e.into_inner());
-        *burst = burst_step(*burst, now, number);
-        if burst.1.count_ones() >= HELD_OPENING_INPUTS {
-            HELD_OPEN_US.store(now, Ordering::Relaxed);
-        }
     } else if LOCKON_INPUTS.contains(&number) {
         LOCKON_PROMPT_US.store(now, Ordering::Relaxed);
         LOCKON_PROMPT_INPUT.store(u32::from(number), Ordering::Relaxed);
-        PLAYER_PROMPT_US.store(now, Ordering::Relaxed);
-    } else if kind_of_input(number) == Kind::Other && !is_hint(name) {
-        PLAYER_PROMPT_US.store(now, Ordering::Relaxed);
     }
-}
-
-/// The run of menu prompts `burst` (begun at, inputs drawn) after `number`
-/// is drawn at `now`: a new run once [`BURST_US`] has passed.
-pub(crate) fn burst_step(burst: (u64, u128), now: u64, number: u16) -> (u64, u128) {
-    let (start, inputs) = if burst.0 == 0 || now.saturating_sub(burst.0) > BURST_US { (now, 0) } else { burst };
-    let bit = u32::from(number.saturating_sub(*MENU_SCREEN_INPUTS.start()));
-    (start, if bit < 128 { inputs | 1u128 << bit } else { inputs })
-}
-
-/// A hint's prompt (`|Hint` among its options): drawn over play and over
-/// menus alike, it tells neither.
-fn is_hint(name: &[u8]) -> bool {
-    name.windows(4).any(|w| w == b"Hint")
-}
-
-/// Whether a held item's screen is up: its menu prompts drawn together at
-/// `open` (0: never), left at `left` (0: never; none opens again for
-/// [`HELD_REOPEN_US`] after), a prompt of the player's drawn at `player`.
-pub(crate) fn held_screen_of(open: u64, left: u64, player: u64) -> bool {
-    let after_left = if left == 0 { 0 } else { left.saturating_add(HELD_REOPEN_US) };
-    open != 0 && open > after_left && open > player
-}
-
-/// Whether the title shows a screen of menu prompts with no menu of the HUD
-/// behind it: an item held up to read or look at (a book, a photo; 8
-/// December). Its prompts ("Open" E, "Show text" Tab, "Turn" Space, "Put
-/// back" Backspace; then "Previous / next page" Q / E) are the menu's
-/// (`GAME_MENU_*`) and drawn with the menu's keys, but no HUD component shows
-/// and the gameplay camera stays live, so only their drawing tells it: it
-/// opens with [`HELD_OPENING_INPUTS`] of them at once. It is left when its
-/// back key is let go ([`held_screen_left`]), when a prompt of the player's
-/// is drawn, or while a menu of the HUD (`menu_hud`: a pause menu, the map, a
-/// shop) is up, which have their own keys. Called each pad poll; `None` when
-/// the prompts are not hooked.
-pub fn held_screen(menu_hud: bool) -> Option<bool> {
-    if !ICON_UPDATES.load(Ordering::Acquire) {
-        return None;
-    }
-    if menu_hud {
-        HELD_LEFT_US.store(clock(), Ordering::Relaxed);
-    }
-    let held = held_screen_of(
-        HELD_OPEN_US.load(Ordering::Relaxed),
-        HELD_LEFT_US.load(Ordering::Relaxed),
-        PLAYER_PROMPT_US.load(Ordering::Relaxed),
-    );
-    static WAS: AtomicBool = AtomicBool::new(false);
-    if WAS.swap(held, Ordering::Relaxed) != held {
-        tracing::info!(
-            held,
-            menu_prompt = MENU_PROMPT_INPUT.load(Ordering::Relaxed),
-            "prompts: a held item's screen of menu prompts (its keys the menu's) or not"
-        );
-    }
-    Some(held)
-}
-
-/// The back key (B) was let go in a menu, or the player walks: a held item's
-/// screen is put away.
-pub fn held_screen_left() {
-    HELD_LEFT_US.store(clock(), Ordering::Relaxed);
 }
 
 /// Whether the `shop_menu` shown is a menu screen: a menu screen's prompt
@@ -739,39 +651,6 @@ mod tests {
         assert!(!shop_screen_of(hidden + 150_000, hidden + 900_000, hidden));
         // A wall's prompt, then E opens the categories.
         assert!(shop_screen_of(hidden + 900_000, hidden + 150_000, hidden));
-    }
-
-    /// 8 December: a book held up draws CANCEL, OPTION, EXTRA_OPTION and
-    /// TAB_RIGHT in the same millisecond; a hint draws one menu prompt.
-    #[test]
-    fn a_held_item_screen_opens_with_its_prompts_together() {
-        use super::{BURST_US, HELD_OPENING_INPUTS, burst_step, held_screen_of, is_hint};
-        let t = 50_000_000;
-        let mut burst = (0, 0);
-        for number in [426, 427, 428, 434] {
-            burst = burst_step(burst, t, number);
-        }
-        assert!(burst.1.count_ones() >= HELD_OPENING_INPUTS);
-        // The same prompt again is one input; prompts far apart are runs of their own.
-        let mut hint = burst_step((0, 0), t, 425);
-        hint = burst_step(hint, t + 1_000, 425);
-        hint = burst_step(hint, t + BURST_US + 1, 426);
-        assert_eq!(hint.1.count_ones(), 1);
-        // Open, then left (Backspace let go) or a prompt of the player's drawn.
-        assert!(held_screen_of(t, 0, 0));
-        assert!(!held_screen_of(t, t + 5_000_000, 0));
-        assert!(!held_screen_of(t, 0, t + 5_000_000));
-        assert!(!held_screen_of(0, 0, 0));
-        // A page turned: its prompts drawn again keep it up.
-        assert!(held_screen_of(t + 6_000_000, 0, t + 5_000_000));
-        // Put away: the prompts drawn once more as it goes (0.64 s later) do not
-        // open it again; another item picked up later does.
-        let left = t + 10_000_000;
-        assert!(!held_screen_of(left + 640_000, left, 0));
-        assert!(held_screen_of(left + 4_000_000, left, 0));
-        assert!(is_hint(b"INPUTHC_0xf2bb78bb|Hint"));
-        assert!(is_hint(b"INPUT_GAME_MENU_ACCEPT|Hint,PromptId=INPUT_GAME_MENU_ACCEPT"));
-        assert!(!is_hint(b"INPUTHC_0xf8982f00|PromptStyle=2"));
     }
 
     #[test]
